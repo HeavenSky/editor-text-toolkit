@@ -51,6 +51,8 @@ See [Convert case](docs/change-case.md) and [Align lines by a regular expression
 
 ## Open a large log without the editor stalling
 
+If an older settings backup exists, plain text mode asks whether to keep the current values or restore the saved ones. See [plain text mode](./docs/plain-text-mode.md).
+
 Plain text mode switches a file to `plaintext` and turns off highlighting, minimap, folding, hovers and suggestions for plain text only. Opening a large `.ts` file in this mode can avoid starting the TypeScript extension. Leaving the mode restores the language and keeps any editor settings you changed in the meantime. See [Open large files in plain text mode](docs/plain-text-mode.md).
 
 ## Compare two snippets without saving them
