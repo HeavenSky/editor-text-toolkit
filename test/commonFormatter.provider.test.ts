@@ -14,6 +14,10 @@ const state = vi.hoisted(() => ({
 	log: vi.fn(),
 	run: vi.fn(),
 	resourceRules: new Map<string, unknown[]>(),
+	folders: [] as {
+		uri: { fsPath: string; scheme: string; path: string; toString(): string };
+		name: string;
+	}[],
 	commands: new Map<string, (...args: any[]) => unknown>(),
 }));
 
@@ -27,12 +31,15 @@ vi.mock("vscode", () => {
 			get isTrusted() {
 				return state.trusted;
 			},
-			workspaceFolders: [],
+			get workspaceFolders() {
+				return state.folders;
+			},
 			textDocuments: [],
 			getConfiguration: (_section: unknown, resource?: { fsPath: string }) => ({
 				get: () => state.resourceRules.get(resource?.fsPath ?? "") ?? state.rules,
 			}),
-			getWorkspaceFolder: () => undefined,
+			getWorkspaceFolder: (resource: { fsPath: string }) =>
+				state.folders.find(folder => resource.fsPath.startsWith(`${folder.uri.fsPath}/`)),
 			onDidChangeConfiguration: event("configuration"),
 			onDidChangeWorkspaceFolders: event("folders"),
 			onDidGrantWorkspaceTrust: event("trust"),
@@ -59,6 +66,13 @@ vi.mock("vscode", () => {
 			},
 		},
 		l10n: { t: (text: string) => text },
+		Uri: { joinPath: (uri: { path: string }) => uri.path.slice(0, uri.path.lastIndexOf("/")) },
+		RelativePattern: class {
+			constructor(
+				public base: string,
+				public pattern: string
+			) {}
+		},
 		Range: class {
 			constructor(
 				public start: number,
@@ -82,7 +96,7 @@ const token = () => ({
 	onCancellationRequested: vi.fn(() => ({ dispose: vi.fn() })),
 });
 const document = (file = "/project/a.ts", scheme = "file") => ({
-	uri: { scheme, fsPath: file, toString: () => `${scheme}:${file}` },
+	uri: { scheme, fsPath: file, path: file, toString: () => `${scheme}:${file}` },
 	isUntitled: false,
 	isClosed: false,
 	version: 1,
@@ -107,6 +121,7 @@ beforeEach(() => {
 	state.events.clear();
 	state.commands.clear();
 	state.resourceRules.clear();
+	state.folders = [];
 	state.errors.mockClear();
 	state.log.mockClear();
 	state.run.mockReset();
@@ -144,14 +159,30 @@ describe("通用格式化 Provider", () => {
 		expect(state.run.mock.calls[0][1]).toBe("const a=1;");
 		expect(edits).toEqual([{ range: { start: 7, end: 8 }, newText: " = " }]);
 	});
-	it("使用文档作用域配置, 不回退全局规则", async () => {
-		state.resourceRules.set("/project/a.ts", [{ ...rule, command: "project-formatter" }]);
-		state.resourceRules.set("/project/b.ts", []);
+	it("注册范围遵循多根设置, 文件夹覆盖为空时排除同语言文件", async () => {
+		state.folders = ["/project", "/other"].map(name => ({ name, uri: document(name).uri }));
+		state.resourceRules.set("/project", [{ ...rule, command: "project-formatter" }]);
+		state.resourceRules.set("/other", []);
 		const { provide } = start();
-		await provide(document(), {}, token());
+		const matching = document("/project/[name].ts");
+		const excluded = document("/other/b.ts");
+		expect(state.providers).toHaveLength(0);
+		state.events.get("open")!(matching);
+		state.events.get("open")!(excluded);
+		expect(state.providers).toHaveLength(1);
+		expect(state.providers[0].selectors).toEqual([
+			{
+				language: "typescript",
+				scheme: "file",
+				pattern: { base: "/project", pattern: "[[]name[]].ts" },
+			},
+		]);
+		await provide(matching, {}, token());
 		expect(state.run.mock.calls[0][0].command).toBe("project-formatter");
-		expect(await provide(document("/project/b.ts"), {}, token())).toEqual([]);
+		expect(await provide(excluded, {}, token())).toEqual([]);
 		expect(state.run).toHaveBeenCalledTimes(1);
+		state.events.get("close")!(matching);
+		expect(state.providers[0].dispose).toHaveBeenCalledOnce();
 	});
 	it("忽略未保存路径文档, 虚拟文档和已取消请求", async () => {
 		const { provide } = start();

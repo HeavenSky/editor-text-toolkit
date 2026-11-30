@@ -1,74 +1,58 @@
-import { describe, it } from "vitest";
-import * as assert from "node:assert";
-import { guessLanguageId, type LanguageContribution } from "../src/features/plainText/language";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type * as vscode from "vscode";
 
-/** 取自 VS Code 内置扩展的贡献声明, 只留下测试需要的字段. */
-const CONTRIBUTIONS: LanguageContribution[] = [
-	{ id: "typescript", extensions: [".ts", ".cts", ".mts"] },
-	{ id: "typescriptreact", extensions: [".tsx"] },
-	{ id: "javascript", extensions: [".js", ".cjs", ".mjs"] },
-	{ id: "json", extensions: [".json"], filenames: [".eslintrc"] },
-	{ id: "jsonc", filenames: ["tsconfig.json"], filenamePatterns: ["tsconfig.*.json"] },
-	{ id: "dockerfile", filenames: ["Dockerfile"], filenamePatterns: ["Dockerfile.*"] },
-	{ id: "log", extensions: [".log"] },
-];
+const host = vi.hoisted(() => ({
+	executeCommand: vi.fn(),
+	activeTextEditor: undefined as
+		| { document: { uri: { toString(): string }; languageId: string } }
+		| undefined,
+}));
 
-describe("plainText language (原语言推断)", () => {
-	it("按扩展名命中", () => {
-		assert.strictEqual(guessLanguageId("/repo/src/big.ts", CONTRIBUTIONS), "typescript");
-		assert.strictEqual(guessLanguageId("/repo/src/App.TSX", CONTRIBUTIONS), "typescriptreact");
-		assert.strictEqual(guessLanguageId("C:\\repo\\a.mjs", CONTRIBUTIONS), "javascript");
+vi.mock("vscode", () => ({
+	commands: { executeCommand: host.executeCommand },
+	window: {
+		get activeTextEditor() {
+			return host.activeTextEditor;
+		},
+	},
+}));
+
+import { redetectLanguage } from "../src/features/plainText/language";
+
+const file = () => ({
+	uri: { toString: () => "file:///workspace/script" },
+	languageId: "plaintext",
+});
+
+beforeEach(() => {
+	host.activeTextEditor = { document: file() };
+	host.executeCommand.mockReset();
+});
+
+describe("重新检测纯文本模式退出后的语言", () => {
+	it("VS Code 检测到语言时保留检测结果", async () => {
+		const document = host.activeTextEditor!.document;
+		host.executeCommand.mockImplementation(async () => {
+			document.languageId = "shellscript";
+		});
+		await redetectLanguage(document as vscode.TextDocument);
+		expect(host.executeCommand.mock.calls).toEqual([["editor.detectLanguage"]]);
 	});
 
-	it("精确文件名优先于扩展名", () => {
-		assert.strictEqual(guessLanguageId("/repo/tsconfig.json", CONTRIBUTIONS), "jsonc");
-		assert.strictEqual(guessLanguageId("/repo/other.json", CONTRIBUTIONS), "json");
+	it("无法检测时打开原生语言选择器", async () => {
+		await redetectLanguage(host.activeTextEditor!.document as vscode.TextDocument);
+		expect(host.executeCommand.mock.calls).toEqual([
+			["editor.detectLanguage"],
+			["workbench.action.editor.changeLanguageMode"],
+		]);
 	});
 
-	it("文件名模式排在精确文件名之后, 扩展名之前", () => {
-		assert.strictEqual(guessLanguageId("/repo/tsconfig.build.json", CONTRIBUTIONS), "jsonc");
-		assert.strictEqual(guessLanguageId("/repo/Dockerfile.dev", CONTRIBUTIONS), "dockerfile");
-	});
-
-	it("用户 files.associations 压过扩展贡献", () => {
-		assert.strictEqual(
-			guessLanguageId("/repo/src/big.ts", CONTRIBUTIONS, { "**/*.ts": "plaintext" }),
-			"plaintext"
-		);
-		assert.strictEqual(
-			guessLanguageId("/repo/logs/app.log", CONTRIBUTIONS, { "/repo/logs/*.log": "json" }),
-			"json"
-		);
-	});
-
-	it("多条模式命中时取最长的一条", () => {
-		const associations = { "**/*.log": "json", "/repo/logs/**/*.log": "javascript" };
-		assert.strictEqual(
-			guessLanguageId("/repo/logs/a.log", CONTRIBUTIONS, associations),
-			"javascript"
-		);
-	});
-
-	it("不含路径分隔符的模式只比文件名", () => {
-		assert.strictEqual(
-			guessLanguageId("/repo/a.log", CONTRIBUTIONS, { "*.log": "json" }),
-			"json"
-		);
-		assert.strictEqual(
-			guessLanguageId("/repo/a.log", CONTRIBUTIONS, { "/other/*.log": "json" }),
-			"log"
-		);
-	});
-
-	it("推断不出时返回 undefined", () => {
-		assert.strictEqual(guessLanguageId("/repo/data.unknownext", CONTRIBUTIONS), undefined);
-		assert.strictEqual(guessLanguageId("/repo/", CONTRIBUTIONS), undefined);
-	});
-
-	it("非字符串的关联值被忽略", () => {
-		assert.strictEqual(
-			guessLanguageId("/repo/a.ts", CONTRIBUTIONS, { "**/*.ts": 42 as unknown as string }),
-			"typescript"
-		);
+	it("自动检测期间切换标签页时不在别的文件上打开选择器", async () => {
+		const document = host.activeTextEditor!.document;
+		host.executeCommand.mockImplementation(async () => {
+			host.activeTextEditor = undefined;
+		});
+		await redetectLanguage(document as vscode.TextDocument);
+		expect(host.executeCommand.mock.calls).toEqual([["editor.detectLanguage"]]);
 	});
 });

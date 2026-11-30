@@ -7,6 +7,11 @@ export interface StoredEntry {
 	target: number;
 	/** null 表示原来没有语言级覆盖. */
 	values: Record<string, unknown>;
+	/** 旧备份可能缺少扩展实际写入的值. */
+	written?: Record<string, unknown>;
+	/** 先于配置写入持久化, 用于关闭过程中断时恢复. */
+	writing?: Record<string, unknown>;
+	legacyKeys?: string[];
 	/** 窗口标识 -> 扩展宿主 PID; 活跃窗口共享原值, 最后一个退出时还原. */
 	owners: Record<string, number>;
 }
@@ -20,7 +25,7 @@ export function processIsAlive(pid: number): boolean {
 	}
 }
 
-export function overrideStorage(root: string, scope: string) {
+export function overrideStorage<T = StoredEntry>(root: string, scope: string) {
 	// globalState 在不同扩展宿主中有各自缓存, 不能用它对共享对象做原子读改写.
 	// 独立文件与跨进程锁让备份和窗口所有权始终从同一份最新状态读取.
 	const directory = path.join(root, "plain-text-settings");
@@ -28,7 +33,7 @@ export function overrideStorage(root: string, scope: string) {
 	const file = path.join(directory, `${name}.json`);
 	const lock = path.join(directory, `${name}.lock`);
 	return {
-		read(): StoredEntry | null | undefined {
+		read(): T | null | undefined {
 			try {
 				return JSON.parse(fs.readFileSync(file, "utf8"));
 			} catch (error) {
@@ -36,7 +41,7 @@ export function overrideStorage(root: string, scope: string) {
 				throw error;
 			}
 		},
-		save(entry: StoredEntry | null): void {
+		save(entry: T | null): void {
 			// null 是迁移墓碑, 防止其他窗口的旧 globalState 缓存再次导入已还原的备份.
 			const temporary = `${file}.${randomUUID()}`;
 			try {

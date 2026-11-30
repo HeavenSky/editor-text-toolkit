@@ -1,10 +1,10 @@
+import { randomUUID } from "node:crypto";
 import * as vscode from "vscode";
 import { getDiffConfig } from "../../shared/config";
 import { isBackItem, showMenu, type MenuItem, type PickOutcome } from "../../shared/quickPick";
 import { DIFF_SCHEME, DiffContentProvider } from "./contentProvider";
 import {
 	aggregateSelections,
-	applyRules,
 	bothSidesEditableInPlace,
 	buildDiffTitle,
 	copyFileName,
@@ -101,7 +101,7 @@ class CompareFeature {
 	 * 用户随时可以执行「清理比较副本」命令, 见 cleanUpCopies().
 	 */
 	private readonly copyRoot: vscode.Uri;
-	private copyCounter = 0;
+	private readonly opening = new Set<string>();
 
 	constructor(context: vscode.ExtensionContext) {
 		// 规则在渲染时才套用, 因此切换启停只需重新触发一次 provide 就能刷新已打开的比较.
@@ -115,6 +115,7 @@ class CompareFeature {
 			this.provider,
 			this.statusBarItem,
 			vscode.workspace.registerTextDocumentContentProvider(DIFF_SCHEME, this.provider),
+			vscode.window.tabGroups.onDidChangeTabs(() => this.evictUnusedSessions()),
 			// 用户直接改 settings.json 时也要刷新计数与已打开的比较, 否则状态栏会与实际规则脱节.
 			vscode.workspace.onDidChangeConfiguration(event => {
 				if (event.affectsConfiguration("textToolkit.diff.normalizationRules")) {
@@ -197,22 +198,44 @@ class CompareFeature {
 				}),
 			}).toString();
 
-		const { uris } = this.registry.createSession(left, right, sessionId => [
+		const { sessionId, uris } = this.registry.createSession(left, right, sessionId => [
 			uriOf(sessionId, "left", left),
 			uriOf(sessionId, "right", right),
 		]);
 		const [leftUri, rightUri] = uris.map(uri => vscode.Uri.parse(uri));
 
-		const languages = resolveLanguages(left.languageId, right.languageId);
-		await this.applyLanguage(leftUri, languages.left);
-		await this.applyLanguage(rightUri, languages.right);
+		this.opening.add(sessionId);
+		try {
+			const languages = resolveLanguages(left.languageId, right.languageId);
+			await this.applyLanguage(leftUri, languages.left);
+			await this.applyLanguage(rightUri, languages.right);
+			await vscode.commands.executeCommand(
+				"vscode.diff",
+				leftUri,
+				rightUri,
+				buildDiffTitle(left, right, this.rules.hasActiveRules)
+			);
+		} finally {
+			this.opening.delete(sessionId);
+			this.evictUnusedSessions();
+		}
+	}
 
-		await vscode.commands.executeCommand(
-			"vscode.diff",
-			leftUri,
-			rightUri,
-			buildDiffTitle(left, right, this.rules.hasActiveRules)
-		);
+	private evictUnusedSessions(): void {
+		const inUse = new Set(this.opening);
+		const retain = (uri: vscode.Uri): void => {
+			const session = this.sessionSlot(uri);
+			if (session) inUse.add(session.sessionId);
+		};
+		for (const group of vscode.window.tabGroups.all) {
+			for (const { input } of group.tabs) {
+				if (input instanceof vscode.TabInputTextDiff) {
+					retain(input.original);
+					retain(input.modified);
+				} else if (input instanceof vscode.TabInputText) retain(input.uri);
+			}
+		}
+		this.registry.evictUnused(inUse);
 	}
 
 	/**
@@ -237,16 +260,20 @@ class CompareFeature {
 	 * 副本的初始内容取"屏幕上正在显示的文本": 已打开的只读文档优先, 读不到时按当前规则重算.
 	 * 用户手改过 settings.json 时前者才准确 —— 那种情况下已打开的 diff 并没有收到刷新事件.
 	 */
-	private renderedText(uri: vscode.Uri, info: SelectionInfo): string {
+	private async renderedText(uri: vscode.Uri, info: SelectionInfo): Promise<string> {
 		const opened = vscode.workspace.textDocuments.find(
 			document => document.uri.toString() === uri.toString()
 		);
-		return opened?.getText() ?? applyRules(info.text, this.rules.activeRules);
+		return opened?.getText() ?? this.provider.render(info.text);
 	}
 
 	/** 该 URI 是不是本扩展写出来的副本文件. */
 	private isCopy(uri: vscode.Uri): boolean {
-		return uri.path.startsWith(`${this.copyRoot.path}/`);
+		return (
+			uri.scheme === this.copyRoot.scheme &&
+			uri.authority === this.copyRoot.authority &&
+			uri.path.startsWith(`${this.copyRoot.path}/`)
+		);
 	}
 
 	/** 把一侧内容写成一个真实文件, 返回它的 URI. */
@@ -317,7 +344,6 @@ class CompareFeature {
 
 		const replaces = source?.original.scheme === DIFF_SCHEME ? source : undefined;
 		const viewColumn = replaces?.tab.group.viewColumn;
-		const title = buildDiffTitle(left, right, this.rules.hasActiveRules, true);
 		const options = viewColumn === undefined ? undefined : { viewColumn, preview: false };
 
 		const nativelyEditable =
@@ -331,30 +357,44 @@ class CompareFeature {
 				"vscode.diff",
 				vscode.Uri.parse(left.sourceUri as string),
 				vscode.Uri.parse(right.sourceUri as string),
-				title,
+				buildDiffTitle(left, right, false, true),
 				options
 			);
 		} else {
-			this.copyCounter += 1;
 			const sessionId = decodeDiffPath(uris[0].path)?.sessionId ?? "unknown";
-			const directory = `${sessionId}${COPY_MARK}${this.copyCounter}`;
-			const [leftUri, rightUri] = await Promise.all([
-				this.writeCopy(
-					directory,
-					"left",
-					left,
-					extensionOf(right.baseName),
-					this.renderedText(uris[0], left)
-				),
-				this.writeCopy(
-					directory,
-					"right",
-					right,
-					extensionOf(left.baseName),
-					this.renderedText(uris[1], right)
-				),
+			const directory = `${sessionId}${COPY_MARK}${randomUUID()}`;
+			const [leftText, rightText] = await Promise.all([
+				this.renderedText(uris[0], left),
+				this.renderedText(uris[1], right),
 			]);
-			await vscode.commands.executeCommand("vscode.diff", leftUri, rightUri, title, options);
+			const [leftCopy, rightCopy] = await Promise.allSettled([
+				this.writeCopy(directory, "left", left, extensionOf(right.baseName), leftText),
+				this.writeCopy(directory, "right", right, extensionOf(left.baseName), rightText),
+			]);
+			if (leftCopy.status === "rejected" || rightCopy.status === "rejected") {
+				const directoryUri = vscode.Uri.joinPath(this.copyRoot, directory);
+				const cleaned = await this.deleteCopies(directoryUri);
+				void vscode.window.showErrorMessage(
+					cleaned
+						? vscode.l10n.t("Could not create both comparison copies.")
+						: vscode.l10n.t(
+								"Could not create both comparison copies. Partial files remain in extension storage."
+							)
+				);
+				return;
+			}
+			await vscode.commands.executeCommand(
+				"vscode.diff",
+				leftCopy.value,
+				rightCopy.value,
+				buildDiffTitle(
+					left,
+					right,
+					leftText !== left.text || rightText !== right.text,
+					true
+				),
+				options
+			);
 		}
 
 		if (replaces) {
@@ -363,11 +403,9 @@ class CompareFeature {
 		}
 	}
 
-	/** 只读 URI 与副本 URI 都能定位到它那一侧的会话数据. */
-	private slotOf(uri: vscode.Uri): SelectionInfo | undefined {
+	private sessionSlot(uri: vscode.Uri): { sessionId: string; slot: DiffSlot } | undefined {
 		if (uri.scheme === DIFF_SCHEME) {
-			const parts = decodeDiffPath(uri.path);
-			return parts ? this.registry.getSlot(parts.sessionId, parts.slot) : undefined;
+			return decodeDiffPath(uri.path) ?? undefined;
 		}
 		if (!this.isCopy(uri)) {
 			return undefined;
@@ -376,9 +414,13 @@ class CompareFeature {
 		const segments = uri.path.slice(this.copyRoot.path.length + 1).split("/");
 		const sessionId = segments[0]?.split(COPY_MARK)[0];
 		const slot = segments[1];
-		return sessionId && (slot === "left" || slot === "right")
-			? this.registry.getSlot(sessionId, slot)
-			: undefined;
+		return sessionId && (slot === "left" || slot === "right") ? { sessionId, slot } : undefined;
+	}
+
+	/** 只读 URI 与副本 URI 都能定位到它那一侧的会话数据. */
+	private slotOf(uri: vscode.Uri): SelectionInfo | undefined {
+		const session = this.sessionSlot(uri);
+		return session ? this.registry.getSlot(session.sessionId, session.slot) : undefined;
 	}
 
 	/** 打开一侧的来源文件, 并选中当初参与比较的那几行. */
@@ -433,12 +475,24 @@ class CompareFeature {
 	 * 什么时候不再需要它们只有用户知道.
 	 */
 	async cleanUpCopies(): Promise<void> {
-		try {
-			await vscode.workspace.fs.delete(this.copyRoot, { recursive: true, useTrash: false });
-		} catch {
-			// 目录不存在(从没做过副本, 或已经清理过)也算清理完成.
+		if (await this.deleteCopies(this.copyRoot)) {
+			vscode.window.setStatusBarMessage(vscode.l10n.t("Comparison copies cleaned up."), 2000);
+		} else {
+			void vscode.window.showErrorMessage(
+				vscode.l10n.t(
+					"Could not clean up comparison copies. Check access to extension storage and try again."
+				)
+			);
 		}
-		vscode.window.setStatusBarMessage(vscode.l10n.t("Comparison copies cleaned up."), 2000);
+	}
+
+	private async deleteCopies(directory: vscode.Uri): Promise<boolean> {
+		try {
+			await vscode.workspace.fs.delete(directory, { recursive: true, useTrash: false });
+			return true;
+		} catch (error) {
+			return error instanceof vscode.FileSystemError && error.code === "FileNotFound";
+		}
 	}
 
 	markSelection(): void {

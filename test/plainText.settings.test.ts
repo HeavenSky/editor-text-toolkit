@@ -123,6 +123,7 @@ describe("纯文本设置备份的作用域隔离", () => {
 
 		// 回到 A: 备份仍在, 还原成 A 进入前的原值(当时未设置).
 		enterWorkspace("file:///wA");
+		state.settings.workspaceLanguage["editor.wordWrap"] = "on";
 		expect(isApplied(context())).toBe(true);
 		await restoreOverrides(context());
 		expect(state.settings.workspaceLanguage["editor.wordWrap"]).toBeUndefined();
@@ -248,6 +249,22 @@ describe("纯文本设置备份的作用域隔离", () => {
 });
 
 describe("模式期间扩展覆盖表", () => {
+	it("退出仅恢复仍匹配扩展写入值的键", async () => {
+		state.settings.globalLanguage["editor.wordWrap"] = "off";
+		const original = { enabled: true };
+		state.settings.globalLanguage["editor.minimap"] = original;
+		await applyOverrides(context(), {
+			"editor.wordWrap": "on",
+			"editor.minimap": { enabled: false },
+		});
+		state.settings.globalLanguage["editor.wordWrap"] = "bounded";
+		state.settings.globalLanguage["editor.minimap"] = { enabled: false };
+		await applyOverrides(context(), { "editor.wordWrap": "on" });
+		await restoreOverrides(context());
+		expect(state.settings.globalLanguage["editor.wordWrap"]).toBe("bounded");
+		expect(state.settings.globalLanguage["editor.minimap"]).toEqual(original);
+		expect(isApplied(context())).toBe(false);
+	});
 	it("重复应用时合并尚未记录的键, 已记录键保留最早原值", async () => {
 		enterWorkspace("file:///wA");
 		state.settings.workspaceLanguage["editor.fontSize"] = 14;

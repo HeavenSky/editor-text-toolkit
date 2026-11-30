@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
-import { applyRules, decodeDiffPath, type NormalizationRule } from "./core";
+import { runRegexTask } from "../regexTask";
+import { decodeDiffPath, type NormalizationRule } from "./core";
 import type { DiffRegistry } from "./registry";
 
 export const DIFF_SCHEME = "text-toolkit-diff";
@@ -13,6 +14,7 @@ export const DIFF_SCHEME = "text-toolkit-diff";
  */
 export class DiffContentProvider implements vscode.TextDocumentContentProvider, vscode.Disposable {
 	private readonly emitter = new vscode.EventEmitter<vscode.Uri>();
+	private warned = false;
 	readonly onDidChange = this.emitter.event;
 
 	constructor(
@@ -20,7 +22,10 @@ export class DiffContentProvider implements vscode.TextDocumentContentProvider, 
 		private readonly getActiveRules: () => NormalizationRule[]
 	) {}
 
-	provideTextDocumentContent(uri: vscode.Uri): string {
+	async provideTextDocumentContent(
+		uri: vscode.Uri,
+		token: vscode.CancellationToken
+	): Promise<string> {
 		const parts = decodeDiffPath(uri.path);
 		const info = parts ? this.registry.getSlot(parts.sessionId, parts.slot) : undefined;
 		if (!info) {
@@ -29,11 +34,37 @@ export class DiffContentProvider implements vscode.TextDocumentContentProvider, 
 				"This comparison is no longer available. Please run the compare command again."
 			);
 		}
-		return applyRules(info.text, this.getActiveRules());
+		const controller = new AbortController();
+		const cancellation = token.onCancellationRequested(() => controller.abort());
+		if (token.isCancellationRequested) controller.abort();
+		try {
+			return await this.render(info.text, controller.signal);
+		} finally {
+			cancellation.dispose();
+		}
+	}
+
+	async render(text: string, signal?: AbortSignal): Promise<string> {
+		const rules = this.getActiveRules();
+		if (rules.length === 0) return text;
+		try {
+			return await runRegexTask({ kind: "normalize", text, rules }, signal);
+		} catch {
+			if (!signal?.aborted && !this.warned) {
+				this.warned = true;
+				void vscode.window.showWarningMessage(
+					vscode.l10n.t(
+						"Comparison normalization could not finish within its limits. The original text is shown."
+					)
+				);
+			}
+			return text;
+		}
 	}
 
 	/** 归一化规则变化后重新渲染全部仍然有效的比较. */
 	refreshAll(): void {
+		this.warned = false;
 		for (const uri of this.registry.issuedUris) {
 			this.emitter.fire(vscode.Uri.parse(uri));
 		}

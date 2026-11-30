@@ -192,9 +192,9 @@ describe("alignByRegex Block", () => {
 		});
 
 		it("A5 含无匹配行", () => {
-			assert.deepStrictEqual(render("a = 1;\n// comment\nbbbb = 2;", "="), [
+			assert.deepStrictEqual(render("a = 1;\n// comment  \nbbbb = 2;", "="), [
 				"a    = 1;",
-				"// comment",
+				"// comment  ",
 				"bbbb = 2;",
 			]);
 		});
@@ -237,6 +237,22 @@ describe("alignByRegex Block", () => {
 
 		it("正则匹配长度不一致时按最宽匹配对齐", () => {
 			assert.deepStrictEqual(render("a => 1;\nbb = 2;", "=>|="), ["a  => 1;", "bb =  2;"]);
+		});
+
+		it("按全角、组合字素和后续 tab 的可视宽度对齐", () => {
+			assert.deepStrictEqual(render("汉=x\t=y\nab=x\t=y\ne\u0301=x\t=y", "="), [
+				"汉=x =y",
+				"ab=x =y",
+				"e\u0301 =x =y",
+			]);
+		});
+
+		it("宽表格累计各列位置, 后续只有一行时停止填充", () => {
+			const columns = "x=".repeat(4000);
+			assert.deepStrictEqual(render(`a=${columns}end\naa=${columns}tail=extra`, "="), [
+				`a =${columns}end`,
+				`aa=${columns}tail=extra`,
+			]);
 		});
 	});
 });

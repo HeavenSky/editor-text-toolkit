@@ -5,9 +5,9 @@
 // 环境变量: VSCODE_APP VS Code 位置; SHOOT_PORT 调试端口; SHOOT_THEME 截图用的颜色主题; TINIFY_KEYS TinyPNG 的 key;
 //          SHOOT_THEME_EXT 额外加载的主题扩展目录, 默认取同级目录下的 editor-comfort-theme(存在时).
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { setTimeout as wait } from "node:timers/promises";
 import { chromium } from "playwright-core";
 import sharp from "sharp";
 
@@ -82,19 +82,68 @@ export function parseArgs(repo) {
  * @param {object} o
  * @param {string} o.repo 扩展仓库根目录
  * @param {string} o.id 短标识, 用于配置目录名(IPC socket 路径不能超过 103 字节, 所以要短)
- * @param {number} o.port 默认调试端口
  * @param {(ws: string) => void} [o.setup] 在工作区目录里准备文件
  * @param {object} [o.settings] 额外的用户设置
  * @param {string[]} [o.open] 启动时打开的文件(相对工作区)
  */
 export async function launch(o) {
+	const port = Number(process.env.SHOOT_PORT || 0);
+	if (!Number.isInteger(port) || port < 0 || port > 65535)
+		throw new Error("SHOOT_PORT 必须是 0 到 65535 之间的整数");
+	const cache = path.join(o.repo, ".ai-ctx", "cache", `${o.id}-shoot`);
+	fs.mkdirSync(cache, { recursive: true });
+	const root = fs.mkdtempSync(path.join(cache, "r-"));
+	const instance = { root };
+	const cleanupOnExit = () => {
+		instance.child?.kill();
+		fs.rmSync(root, { recursive: true, force: true });
+	};
+	let closing;
+	const close = () =>
+		(closing ??= (async () => {
+			try {
+				if (instance.browser) {
+					await Promise.race([
+						instance.browser.close().catch(() => {}),
+						wait(2000, undefined, { ref: false }),
+					]);
+				}
+			} finally {
+				if (instance.child && !instance.exited) {
+					instance.child.kill();
+					await Promise.race([instance.closed, wait(2000, undefined, { ref: false })]);
+					if (!instance.exited) {
+						instance.child.kill("SIGKILL");
+						await Promise.race([
+							instance.closed,
+							wait(2000, undefined, { ref: false }),
+						]);
+					}
+				}
+				fs.rmSync(root, { recursive: true, force: true });
+				process.off("exit", cleanupOnExit);
+				process.off("SIGINT", interrupt);
+				process.off("SIGTERM", terminate);
+			}
+		})());
+	const interrupt = () => void close().finally(() => process.exit(130));
+	const terminate = () => void close().finally(() => process.exit(143));
+	process.once("exit", cleanupOnExit);
+	process.once("SIGINT", interrupt);
+	process.once("SIGTERM", terminate);
+	try {
+		return await launchWorkspace(o, instance, port, close);
+	} catch (error) {
+		await close();
+		throw error;
+	}
+}
+
+async function launchWorkspace(o, instance, port, close) {
 	const { out, readme, only } = parseArgs(o.repo);
 	const app = process.env.VSCODE_APP || "/Applications/Visual Studio Code.app";
 	const code = path.join(app, "Contents/MacOS/Code");
-	const port = Number(process.env.SHOOT_PORT || o.port);
-	// 配置目录, 工作区与扩展目录每次重建, 不残留上次的窗口布局; 工作区放在 ~/.cache 下, 截图里的路径短且不暴露仓库位置
-	const root = path.join(os.homedir(), ".cache", `${o.id}-shoot`);
-	fs.rmSync(root, { recursive: true, force: true });
+	const { root } = instance;
 	const profile = path.join(root, "p");
 	const ws = path.join(root, "demo");
 	const settingsFile = path.join(profile, "User", "settings.json");
@@ -138,7 +187,7 @@ export async function launch(o) {
 
 	const extArgs = [`--extensionDevelopmentPath=${o.repo}`];
 	if (hasThemeExt) extArgs.push(`--extensionDevelopmentPath=${path.resolve(themeExt)}`);
-	const proc = spawn(
+	const proc = (instance.child = spawn(
 		code,
 		[
 			ws,
@@ -147,6 +196,7 @@ export async function launch(o) {
 			"--extensions-dir",
 			path.join(root, "ext"),
 			...extArgs,
+			"--remote-debugging-address=127.0.0.1",
 			`--remote-debugging-port=${port}`,
 			"--disable-workspace-trust",
 			"--skip-welcome",
@@ -154,25 +204,59 @@ export async function launch(o) {
 			"--new-window",
 			...(o.open ?? []).map(f => path.join(ws, f)),
 		],
-		{ stdio: "ignore" }
+		{ stdio: ["ignore", "ignore", "pipe"] }
+	));
+	instance.closed = new Promise(resolve =>
+		proc.once("close", () => {
+			instance.exited = true;
+			resolve();
+		})
 	);
-	const kill = () => {
-		try {
-			proc.kill();
-		} catch {}
-	};
-	process.on("exit", kill);
+	proc.once("error", () => {
+		instance.exited = true;
+	});
+	let endpoint;
+	let stderr = "";
+	proc.stderr.setEncoding("utf8").on("data", chunk => {
+		stderr = (stderr + chunk).slice(-2048);
+		endpoint ??=
+			/^DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[\da-f-]+)\r?$/im.exec(
+				stderr
+			)?.[1];
+	});
 
 	let browser;
-	for (let i = 0; i < 60 && !browser; i++) {
-		await sleep(1000);
-		try {
-			browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
-		} catch {}
+	const deadline = Date.now() + 60_000;
+	while (Date.now() < deadline && !browser && !instance.exited) {
+		if (!endpoint && port === 0) {
+			const activePort = path.join(profile, "DevToolsActivePort");
+			try {
+				const [assignedPort, socket] = fs
+					.readFileSync(activePort, "utf8")
+					.trim()
+					.split(/\r?\n/);
+				if (
+					/^\d{1,5}$/.test(assignedPort) &&
+					Number(assignedPort) > 0 &&
+					Number(assignedPort) <= 65535 &&
+					/^\/devtools\/browser\/[\da-f-]+$/i.test(socket)
+				)
+					endpoint = `ws://127.0.0.1:${assignedPort}${socket}`;
+			} catch (error) {
+				if (error.code !== "ENOENT") throw error;
+			}
+		}
+		if (endpoint && (port === 0 || Number(new URL(endpoint).port) === port)) {
+			try {
+				browser = instance.browser = await chromium.connectOverCDP(endpoint, {
+					timeout: 1000,
+				});
+			} catch {}
+		}
+		if (!browser) await sleep(250);
 	}
 	if (!browser) {
-		kill();
-		throw new Error("连不上 VS Code 的调试端口");
+		throw new Error("本轮 VS Code 未提供可连接的调试端点，请检查 SHOOT_PORT 是否被占用");
 	}
 	let page;
 	for (let i = 0; i < 60 && !page; i++) {
@@ -190,7 +274,6 @@ export async function launch(o) {
 		if (!page) await sleep(1000);
 	}
 	if (!page) {
-		kill();
 		throw new Error("没找到工作台页面");
 	}
 	await page.waitForSelector(".monaco-workbench .part.editor", { timeout: 60000 });
@@ -319,10 +402,7 @@ export async function launch(o) {
 			}
 			return file;
 		},
-		async close() {
-			await browser.close().catch(() => {});
-			kill();
-		},
+		close,
 	};
 	return h;
 }

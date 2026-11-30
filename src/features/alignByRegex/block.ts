@@ -2,7 +2,6 @@ import type { Line } from "./line";
 import { PartType, type Part } from "./part";
 import {
 	checkedRegex,
-	extendToLength,
 	tabAwareLength,
 	trimButOne,
 	trimEnd,
@@ -67,6 +66,7 @@ export class Block {
 
 	trim(): Block {
 		for (const line of this.lines) {
+			if (Block.matchCount(line) === 0) continue;
 			for (let i = 0; i < line.parts.length; i++) {
 				const part = line.parts[i];
 				if (i === 0) {
@@ -92,24 +92,13 @@ export class Block {
 	 * 施加同一目标宽度, 因此 active(j) 内各行在前 2j 个 part 上的累计宽度恒等,
 	 * 逐 part 取最大宽度即等价于真正的列对齐.
 	 */
-	align(tabSize: number): Block {
-		const maxMatches = this.lines.reduce(
-			(max, line) => Math.max(max, Block.matchCount(line)),
-			0
-		);
-
-		for (let matchIndex = 0; matchIndex < maxMatches; matchIndex++) {
-			const active = this.lines.filter(line => Block.matchCount(line) >= matchIndex + 1);
+	align(tabSize: number, paddingBudget = Infinity): Block {
+		let active = this.lines;
+		let column = 0;
+		for (let matchIndex = 0; active.length >= 2; matchIndex++) {
+			active = active.filter(line => Block.matchCount(line) > matchIndex);
 			if (active.length < 2) {
-				/* 只有一行拥有该列匹配时无对齐对象, 保持原样 */
-				continue;
-			}
-
-			// 活跃行的前序 part 已在更早的列对齐步骤里补到同一宽度, 本列起始列按任一活跃行
-			// 累计即得; tab 的制表位从绝对可视列起算, 起始列不同会算出不同宽度.
-			let column = 0;
-			for (let partIndex = 0; partIndex < 2 * matchIndex; partIndex++) {
-				column += tabAwareLength(active[0].parts[partIndex].value, tabSize, column);
+				break;
 			}
 			for (const partIndex of [2 * matchIndex, 2 * matchIndex + 1]) {
 				const columnWidth = active.reduce(
@@ -118,12 +107,11 @@ export class Block {
 					0
 				);
 				for (const line of active) {
-					line.parts[partIndex].value = extendToLength(
-						line.parts[partIndex].value,
-						columnWidth,
-						tabSize,
-						column
-					);
+					const part = line.parts[partIndex];
+					const padding = columnWidth - tabAwareLength(part.value, tabSize, column);
+					paddingBudget -= padding;
+					if (paddingBudget < 0) throw new Error("正则对齐输出超过上限");
+					part.value += " ".repeat(padding);
 				}
 				column += columnWidth;
 			}

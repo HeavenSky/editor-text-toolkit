@@ -4,7 +4,7 @@ import {
 	planTemporaryAssociations,
 	toFileAssociationPattern,
 } from "./core";
-import { guessLanguageId, type LanguageContribution } from "./language";
+import { overrideStorage } from "./settingsStorage";
 
 /**
  * 以纯文本模式打开文件, 且不惊动语言扩展.
@@ -25,20 +25,24 @@ const ASSOCIATIONS_KEY = "associations";
 const ASSOCIATIONS_TARGET = vscode.ConfigurationTarget.Global;
 const PENDING_ASSOCIATIONS_KEY = "textToolkit.plainText.pendingAssociations";
 
+function associationStorage(context: vscode.ExtensionContext) {
+	return overrideStorage<string[]>(context.globalStorageUri.fsPath, PENDING_ASSOCIATIONS_KEY);
+}
+
+type AssociationStorage = ReturnType<typeof associationStorage>;
+const needsLanguageDetection = new WeakSet<vscode.TextDocument>();
+
 export interface PlainTextOpenResult {
 	uri: vscode.Uri;
 	/** 打开失败时为 undefined. */
 	document?: vscode.TextDocument;
-	/** 打开前该文件本应使用的语言; 推断不出时为 undefined. */
-	originalLanguageId?: string;
+	/** null 表示打开时抑制了语言关联, 需要由 VS Code 重新识别. */
+	originalLanguageId?: string | null;
+	tooLarge?: boolean;
 }
 
 function associationsConfiguration(): vscode.WorkspaceConfiguration {
 	return vscode.workspace.getConfiguration(ASSOCIATIONS_SECTION);
-}
-
-function readUserAssociations(): Record<string, string> {
-	return associationsConfiguration().get<Record<string, string>>(ASSOCIATIONS_KEY, {});
 }
 
 function readGlobalAssociations(): Record<string, string> | undefined {
@@ -46,43 +50,23 @@ function readGlobalAssociations(): Record<string, string> | undefined {
 		?.globalValue;
 }
 
-function collectLanguageContributions(): LanguageContribution[] {
-	const contributions: LanguageContribution[] = [];
-	for (const extension of vscode.extensions.all) {
-		const languages = extension.packageJSON?.contributes?.languages;
-		if (!Array.isArray(languages)) {
-			continue;
-		}
-		for (const language of languages) {
-			if (language && typeof language.id === "string") {
-				contributions.push(language as LanguageContribution);
-			}
-		}
-	}
-	return contributions;
-}
-
 /** 返回本次实际新增的 pattern; 用户已有的同名关联保持原样, 撤销时也只处理返回值. */
 async function addAssociations(
-	context: vscode.ExtensionContext,
+	storage: AssociationStorage,
 	patterns: readonly string[]
 ): Promise<string[]> {
 	const { next, added } = planTemporaryAssociations(readGlobalAssociations(), patterns);
 	if (added.length === 0) {
 		return added;
 	}
-	const pending = new Set(context.globalState.get<string[]>(PENDING_ASSOCIATIONS_KEY, []));
-	for (const pattern of added) {
-		pending.add(pattern);
-	}
-	await context.globalState.update(PENDING_ASSOCIATIONS_KEY, [...pending]);
+	storage.save(added);
 	await associationsConfiguration().update(ASSOCIATIONS_KEY, next, ASSOCIATIONS_TARGET);
 	return added;
 }
 
 /** 只摘掉自己写进去的键; 全部摘完后若对象已空则整条设置移除, 不留 `"files.associations": {}`. */
 async function removeAssociations(
-	context: vscode.ExtensionContext,
+	storage: AssociationStorage,
 	patterns: readonly string[]
 ): Promise<void> {
 	const current = readGlobalAssociations();
@@ -104,23 +88,23 @@ async function removeAssociations(
 		}
 	}
 
-	const pending = context.globalState
-		.get<string[]>(PENDING_ASSOCIATIONS_KEY, [])
-		.filter(pattern => !patterns.includes(pattern));
-	await context.globalState.update(
-		PENDING_ASSOCIATIONS_KEY,
-		pending.length > 0 ? pending : undefined
-	);
+	storage.save([]);
+}
+
+async function recoverAssociations(
+	context: vscode.ExtensionContext,
+	storage: AssociationStorage
+): Promise<void> {
+	const current = storage.read();
+	const pending = current ?? context.globalState.get<string[]>(PENDING_ASSOCIATIONS_KEY, []);
+	if (pending.length > 0) await removeAssociations(storage, pending);
 }
 
 /** 上次会话异常结束时可能留下临时关联, 激活时清掉. */
 export async function cleanUpPendingAssociations(context: vscode.ExtensionContext): Promise<void> {
-	const pending = context.globalState.get<string[]>(PENDING_ASSOCIATIONS_KEY, []);
-	if (pending.length === 0) {
-		return;
-	}
+	const storage = associationStorage(context);
 	try {
-		await removeAssociations(context, pending);
+		await storage.exclusive(() => recoverAssociations(context, storage));
 	} catch {
 		/* 设置暂时不可写时下次激活再试 */
 	}
@@ -131,13 +115,28 @@ function findOpenDocument(uri: vscode.Uri): vscode.TextDocument | undefined {
 	return vscode.workspace.textDocuments.find(document => document.uri.toString() === key);
 }
 
+function openedResult(uri: vscode.Uri, document: vscode.TextDocument): PlainTextOpenResult {
+	return {
+		uri,
+		document,
+		originalLanguageId:
+			document.languageId === PLAIN_TEXT_LANGUAGE_ID && needsLanguageDetection.has(document)
+				? null
+				: document.languageId,
+	};
+}
+
 async function openPlainly(uri: vscode.Uri): Promise<PlainTextOpenResult> {
 	try {
 		const document = await vscode.workspace.openTextDocument(uri);
-		return { uri, document, originalLanguageId: document.languageId };
-	} catch {
-		return { uri };
+		return openedResult(uri, document);
+	} catch (error) {
+		return { uri, tooLarge: cannotSynchronize(error) };
 	}
+}
+
+function cannotSynchronize(error: unknown): boolean {
+	return error instanceof Error && /cannot be synchronized with extensions/i.test(error.message);
 }
 
 /**
@@ -151,7 +150,7 @@ export async function openDocumentsAsPlainText(
 ): Promise<PlainTextOpenResult[]> {
 	const results = new Map<string, PlainTextOpenResult>();
 	const order: string[] = [];
-	const viaAssociation: { uri: vscode.Uri; pattern: string; originalLanguageId?: string }[] = [];
+	const viaAssociation: { uri: vscode.Uri; pattern: string }[] = [];
 
 	for (const uri of uris) {
 		const key = uri.toString();
@@ -162,7 +161,7 @@ export async function openDocumentsAsPlainText(
 		const opened = findOpenDocument(uri);
 		if (opened) {
 			// 已经打开过: 模型早就建好, 语言扩展也早已被激活, 临时关联毫无意义.
-			results.set(key, { uri, document: opened, originalLanguageId: opened.languageId });
+			results.set(key, openedResult(uri, opened));
 			continue;
 		}
 		const pattern = suppressLanguageActivation
@@ -176,60 +175,46 @@ export async function openDocumentsAsPlainText(
 	}
 
 	if (viaAssociation.length > 0) {
-		// 语言必须在挂上临时关联之前推断, 否则推出来的只会是 plaintext.
-		const contributions = collectLanguageContributions();
-		const associations = readUserAssociations();
-		for (const target of viaAssociation) {
-			target.originalLanguageId = guessLanguageId(
-				target.uri.fsPath,
-				contributions,
-				associations
-			);
-		}
-
-		const patterns = viaAssociation.map(target => target.pattern);
-		let added: string[] = [];
-		let associated = true;
+		const storage = associationStorage(context);
 		try {
-			added = await addAssociations(context, patterns);
-		} catch {
-			// 设置不可写(只读配置文件, 受管策略等): 退回普通打开, 慢但不至于打不开.
-			associated = false;
-		}
-		if (!associated) {
-			for (const target of viaAssociation) {
-				results.set(target.uri.toString(), await openPlainly(target.uri));
-			}
-			return order
-				.map(key => results.get(key))
-				.filter((result): result is PlainTextOpenResult => result !== undefined);
-		}
-		try {
-			for (const target of viaAssociation) {
-				const key = target.uri.toString();
+			await storage.exclusive(async () => {
+				await recoverAssociations(context, storage);
+				const unopened = viaAssociation.filter(({ uri }) => {
+					const document = findOpenDocument(uri);
+					if (!document) return true;
+					results.set(uri.toString(), openedResult(uri, document));
+					return false;
+				});
 				try {
-					const document = await vscode.workspace.openTextDocument(target.uri);
-					// 钉死语言: 之后撤销关联时模型才不会跳回原语言并激活语言扩展.
-					await vscode.languages.setTextDocumentLanguage(
-						document,
-						PLAIN_TEXT_LANGUAGE_ID
+					const added = new Set(
+						await addAssociations(
+							storage,
+							unopened.map(target => target.pattern)
+						)
 					);
-					results.set(key, {
-						uri: target.uri,
-						document,
-						originalLanguageId: target.originalLanguageId,
-					});
-				} catch {
-					results.set(key, { uri: target.uri });
+					for (const { uri, pattern } of unopened) {
+						const result = await openPlainly(uri);
+						if (
+							added.has(pattern) &&
+							result.document?.languageId === PLAIN_TEXT_LANGUAGE_ID
+						) {
+							result.document = await vscode.languages.setTextDocumentLanguage(
+								result.document,
+								PLAIN_TEXT_LANGUAGE_ID
+							);
+							needsLanguageDetection.add(result.document);
+							result.originalLanguageId = null;
+						}
+						results.set(uri.toString(), result);
+					}
+				} finally {
+					await recoverAssociations(context, storage);
 				}
-			}
-		} finally {
-			try {
-				if (added.length > 0) {
-					await removeAssociations(context, added);
-				}
-			} catch {
-				/* 撤销失败时残留条目记在 globalState 里, 下次激活再清 */
+			});
+		} catch {
+			for (const { uri } of viaAssociation) {
+				if (!results.has(uri.toString()))
+					results.set(uri.toString(), await openPlainly(uri));
 			}
 		}
 	}

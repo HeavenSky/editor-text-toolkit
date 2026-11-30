@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { PLAIN_TEXT_LANGUAGE_ID } from "./core";
 import { overrideStorage, processIsAlive, type StoredEntry } from "./settingsStorage";
 
@@ -33,7 +34,7 @@ function plainTextConfiguration(): vscode.WorkspaceConfiguration {
 	return vscode.workspace.getConfiguration(undefined, { languageId: PLAIN_TEXT_LANGUAGE_ID });
 }
 
-function readPreviousValue(
+function readScopedValue(
 	configuration: vscode.WorkspaceConfiguration,
 	key: string,
 	target: vscode.ConfigurationTarget
@@ -45,6 +46,12 @@ function readPreviousValue(
 	return target === vscode.ConfigurationTarget.Workspace
 		? inspected.workspaceLanguageValue
 		: inspected.globalLanguageValue;
+}
+
+function stillOwned(entry: StoredEntry, key: string, current: unknown): boolean {
+	return [entry.written, entry.writing].some(
+		values => values && Object.hasOwn(values, key) && isDeepStrictEqual(values[key], current)
+	);
 }
 
 /**
@@ -144,23 +151,55 @@ export async function applyOverrides(
 			: vscode.ConfigurationTarget.Global;
 
 	const scope = workspaceScopeId();
-	const configuration = plainTextConfiguration();
 	const storage = storageFor(context, scope);
 	try {
 		if (!(await resolveLegacyWorkspace(context)))
 			return { applied: 0, failed: Object.keys(overrides) };
 		return await storage.exclusive(async () => {
-			const entry = readEntry(context, scope) ?? { target, values: {}, owners: {} };
+			const entry = readEntry(context, scope) ?? {
+				target,
+				values: {},
+				owners: {},
+				written: {},
+			};
+			if (!entry.written) {
+				entry.legacyKeys = Object.keys(entry.values);
+				entry.written = {};
+			}
+			const written = entry.written;
+			const writing = (entry.writing ??= {});
 			entry.owners[ownerId(context)] = process.pid;
 			const failed: string[] = [];
 			let applied = 0;
 			for (const [key, value] of Object.entries(overrides)) {
 				try {
-					if (!Object.hasOwn(entry.values, key))
-						entry.values[key] = readPreviousValue(configuration, key, target) ?? null;
-					// 先持久化原值, 崩溃时也不会只留下设置覆盖而丢失备份.
+					const configuration = plainTextConfiguration();
+					const current = readScopedValue(configuration, key, target) ?? null;
+					if (
+						(Object.hasOwn(written, key) || Object.hasOwn(writing, key)) &&
+						!stillOwned(entry, key, current)
+					) {
+						failed.push(key);
+						continue;
+					}
+					if (!Object.hasOwn(entry.values, key)) entry.values[key] = current;
+					if (Object.hasOwn(writing, key) && isDeepStrictEqual(current, writing[key]))
+						written[key] = writing[key];
+					writing[key] = value ?? null;
+					try {
+						// 在设置写入前记录目标值, 便于宿主在两步之间退出时恢复.
+						storage.save(entry);
+						await configuration.update(key, value, target, true);
+					} catch (error) {
+						delete writing[key];
+						storage.save(entry);
+						throw error;
+					}
+					written[key] = value ?? null;
+					delete writing[key];
+					if (entry.legacyKeys)
+						entry.legacyKeys = entry.legacyKeys.filter(candidate => candidate !== key);
 					storage.save(entry);
-					await configuration.update(key, value, target, true);
 					applied++;
 				} catch {
 					failed.push(key);
@@ -180,7 +219,6 @@ export async function restoreOverrides(
 	releaseOwner = true
 ): Promise<number> {
 	const scope = workspaceScopeId();
-	const configuration = plainTextConfiguration();
 	const storage = storageFor(context, scope);
 	try {
 		if (!(await resolveLegacyWorkspace(context))) return 0;
@@ -198,14 +236,24 @@ export async function restoreOverrides(
 			let restored = 0;
 			for (const [key, value] of Object.entries(entry.values)) {
 				try {
-					await configuration.update(
-						key,
-						value === null ? undefined : value,
-						entry.target,
-						true
-					);
+					const configuration = plainTextConfiguration();
+					const current = readScopedValue(configuration, key, entry.target) ?? null;
+					const matchesWrite =
+						!entry.written ||
+						entry.legacyKeys?.includes(key) ||
+						stillOwned(entry, key, current);
+					if (matchesWrite && !isDeepStrictEqual(current, value)) {
+						await configuration.update(
+							key,
+							value === null ? undefined : value,
+							entry.target,
+							true
+						);
+						restored++;
+					}
 					delete entry.values[key];
-					restored++;
+					if (entry.written) delete entry.written[key];
+					if (entry.writing) delete entry.writing[key];
 				} catch {
 					// 保留失败键供下次恢复, 不把暂时写入失败当成已恢复.
 				}

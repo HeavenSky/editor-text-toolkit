@@ -80,23 +80,39 @@ export async function runCaseCommand(commandLabel: string): Promise<void> {
 	}
 
 	const document = editor.document;
-	const actions: ReplacementAction[] = [];
-
-	await editor.edit(editBuilder => {
-		for (const selection of editor.selections) {
-			const range = resolveTargetRange(selection, document);
-			if (!range) {
-				continue;
+	const comparePositions = (a: vscode.Position, b: vscode.Position): number =>
+		a.line - b.line || a.character - b.character;
+	const targets = editor.selections
+		.map((selection, index) => ({ range: resolveTargetRange(selection, document), index }))
+		.filter((target): target is { range: vscode.Range; index: number } => Boolean(target.range))
+		.sort((a, b) => comparePositions(a.range.start, b.range.start));
+	const merged: typeof targets = [];
+	for (const target of targets) {
+		const previous = merged.at(-1);
+		if (previous && comparePositions(target.range.start, previous.range.end) < 0) {
+			if (compareByEndPosition(target.range, previous.range) > 0) {
+				previous.range = new vscode.Range(previous.range.start, target.range.end);
 			}
-			const action = buildAction(range, document, command.transform);
-			actions.push(action);
-			if (action.replacement !== action.text) {
-				editBuilder.replace(action.range, action.replacement);
-			}
+			previous.index = Math.min(previous.index, target.index);
+		} else {
+			merged.push(target);
 		}
-	});
+	}
+	const actions = merged
+		.sort((a, b) => a.index - b.index)
+		.map(({ range }) => buildAction(range, document, command.transform));
 
 	if (actions.length === 0) {
+		return;
+	}
+	if (
+		!(await editor.edit(editBuilder => {
+			for (const action of actions) {
+				if (action.replacement !== action.text)
+					editBuilder.replace(action.range, action.replacement);
+			}
+		}))
+	) {
 		return;
 	}
 

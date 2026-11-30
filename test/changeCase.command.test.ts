@@ -40,9 +40,19 @@ const { MockRange, MockSelection } = vi.hoisted(() => {
 });
 
 const state = vi.hoisted(() => {
-	const bundle = { lines: [] as string[], selections: [] as unknown[] };
+	const bundle = { lines: [] as string[], selections: [] as unknown[], rejectEdit: false };
 	const model = {
 		eol: 1,
+		lineAt(line: number) {
+			return { range: new MockRange(line, 0, line, bundle.lines[line].length) };
+		},
+		getWordRangeAtPosition(at: Position) {
+			const match = [...bundle.lines[at.line].matchAll(/\w+/g)].find(
+				word => word.index <= at.character && at.character <= word.index + word[0].length
+			);
+			if (match)
+				return new MockRange(at.line, match.index, at.line, match.index + match[0].length);
+		},
 		getText(range: { start: Position; end: Position }): string {
 			const { lines } = bundle;
 			if (range.start.line === range.end.line) {
@@ -58,6 +68,12 @@ const state = vi.hoisted(() => {
 	};
 	return {
 		model,
+		get rejectEdit() {
+			return bundle.rejectEdit;
+		},
+		set rejectEdit(value: boolean) {
+			bundle.rejectEdit = value;
+		},
 		get lines() {
 			return bundle.lines;
 		},
@@ -73,6 +89,7 @@ const state = vi.hoisted(() => {
 		reset(text: string) {
 			bundle.lines = text.split("\n");
 			bundle.selections = [];
+			bundle.rejectEdit = false;
 		},
 	};
 });
@@ -93,6 +110,9 @@ vi.mock("vscode", () => ({
 	},
 	l10n: { t: (text: string) => text },
 }));
+vi.mock("../src/shared/config", () => ({
+	getAdvanced: () => ({ changeCase: { includeDotInCurrentWord: false } }),
+}));
 
 const editor = {
 	document: state.model,
@@ -106,14 +126,24 @@ const editor = {
 	edit(callback: (builder: { replace: (range: RangeLike, text: string) => void }) => unknown) {
 		const pending: { range: RangeLike; text: string }[] = [];
 		callback({ replace: (range: RangeLike, text: string) => pending.push({ range, text }) });
-		for (const { range: editRange, text } of [...pending].sort(
+		const sorted = pending.sort(
 			(a, b) =>
 				b.range.start.line - a.range.start.line ||
 				b.range.start.character - a.range.start.character
-		)) {
+		);
+		const compare = (a: Position, b: Position) => a.line - b.line || a.character - b.character;
+		if (
+			state.rejectEdit ||
+			sorted.some(
+				({ range }, index) =>
+					index > 0 && compare(range.end, sorted[index - 1].range.start) > 0
+			)
+		)
+			return Promise.resolve(false);
+		for (const { range: editRange, text } of sorted) {
 			applyReplace(editRange, text);
 		}
-		return Promise.resolve();
+		return Promise.resolve(true);
 	},
 };
 
@@ -141,6 +171,23 @@ import { runCaseCommand } from "../src/features/changeCase/command";
 beforeEach(() => state.reset(""));
 
 describe("大小写转换的选区重建", () => {
+	it("同一词内的两个光标和相交的显式选区只提交一次替换", async () => {
+		state.reset("foo-bar tail");
+		editor.selections = [range(0, 1, 0, 1), range(0, 5, 0, 5), range(0, 5, 0, 9)];
+		await runCaseCommand("camel");
+		expect(state.lines).toEqual(["fooBarTail"]);
+		expect(state.selections).toEqual([new MockSelection(0, 0, 0, 7)]);
+	});
+
+	it("编辑提交被拒绝时保留现有选区", async () => {
+		state.reset("foo-bar");
+		const original = [range(0, 0, 0, 7)];
+		editor.selections = original;
+		state.rejectEdit = true;
+		await runCaseCommand("camel");
+		expect(state.lines).toEqual(["foo-bar"]);
+		expect(state.selections).toBe(original);
+	});
 	it("同一行的前序单行选区会平移后续选区", async () => {
 		state.reset("aa-bb cc-dd");
 		editor.selections = [range(0, 0, 0, 5), range(0, 6, 0, 11)];

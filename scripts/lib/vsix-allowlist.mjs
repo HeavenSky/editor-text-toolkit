@@ -24,8 +24,7 @@ const NLS = ["package.nls.json", "package.nls.zh-cn.json"];
  * @param {string[]} input.l10nEntries  - `pkg.l10n` 目录下的文件路径, 相对该目录且**含子目录**
  *                                      (例如 `bundle.l10n.zh-cn.json`, `yaml-server/bundle.l10n.json`);
  *                                      无 `pkg.l10n` 时传空数组
- * @param {string[]} [input.outEntries] - `pkg.main` 所在目录下的文件名; 用于放行与 bundle 并列的
- *                                      WebAssembly 产物。省略时按空数组处理。
+ * @param {string[]} [input.outEntries] - `pkg.main` 所在目录下的文件名, 包括运行时辅助产物。
  * @returns {Set<string>} VSIX 内应当存在的条目 (相对 `extension/`)
  */
 export default function deriveAllowlist({ pkg, rootEntries, l10nEntries, outEntries = [] }) {
@@ -42,7 +41,8 @@ export default function deriveAllowlist({ pkg, rootEntries, l10nEntries, outEntr
 	if (pkg.main) {
 		const outDir = strip(pkg.main).split("/").slice(0, -1).join("/");
 		for (const name of outEntries) {
-			if (name.endsWith(".wasm")) allowed.add(outDir ? `${outDir}/${name}` : name);
+			if (name.endsWith(".wasm") || name === "regex-worker.js")
+				allowed.add(outDir ? `${outDir}/${name}` : name);
 		}
 	}
 

@@ -36,7 +36,7 @@ Find the message or symptom you see; each entry gives the cause and the fix. Mes
 
 ## A large file is still slow in plain text mode
 
-- **Cause:** the mode removes rendering and language-service work, but VS Code still loads the whole file into memory. Files of hundreds of MB stay slow, and `files.maxMemoryForLargeFilesMB` still limits what VS Code opens.
+- **Cause:** VS Code still loads the whole file into memory and caps how much text it shares with extensions.
 - **Fix:** use a pager or log viewer outside VS Code for files that size. See [What it cannot speed up](plain-text-mode.md#what-it-cannot-speed-up).
 
 ## A comparison copy turned into an editor for a deleted file

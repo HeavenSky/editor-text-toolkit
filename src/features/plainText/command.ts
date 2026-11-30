@@ -8,10 +8,12 @@ import {
 	PLAIN_TEXT_LANGUAGE_ID,
 	shouldPromptForSize,
 } from "./core";
+import { redetectLanguage } from "./language";
 import { cleanUpPendingAssociations, openDocumentsAsPlainText } from "./openFile";
 import { applyOverrides, isApplied, restoreOverrides } from "./settings";
 
 const NEVER_PROMPT_KEY = "textToolkit.plainText.neverPromptForLargeFiles";
+const MODEL_SYNC_LIMIT_MB = 50;
 
 function basename(uri: vscode.Uri): string {
 	return uri.path.split("/").pop() || uri.toString();
@@ -33,8 +35,8 @@ async function isDirectory(uri: vscode.Uri): Promise<boolean> {
  * 语言原值按 uri 记忆, 退出时还原; 设置原值由 settings.ts 持久化记忆.
  */
 class PlainTextModeManager {
-	/** uri.toString() -> 进入模式前的 languageId. */
-	private readonly previousLanguages = new Map<string, string>();
+	/** null 表示首次打开时抑制了语言关联. */
+	private readonly previousLanguages = new Map<string, string | null>();
 	/** uri.toString() -> 进入模式前的行号显示方式(仅在我们改过时才有值). */
 	private readonly previousLineNumbers = new Map<string, vscode.TextEditorLineNumbersStyle>();
 	private readonly promptedUris = new Set<string>();
@@ -70,14 +72,17 @@ class PlainTextModeManager {
 
 	/**
 	 * `originalLanguageId`: 文件是以"打开时就压成 plaintext"的方式进来的, 此时 document.languageId
-	 * 已经是 plaintext, 退出时要还原的是调用方推断出来的原语言.
+	 * 已经是 plaintext. null 表示退出时交由 VS Code 确定语言.
 	 */
-	async enter(editor: vscode.TextEditor, originalLanguageId?: string): Promise<void> {
+	async enter(editor: vscode.TextEditor, originalLanguageId?: string | null): Promise<void> {
 		const document = editor.document;
 		const key = document.uri.toString();
 
 		if (!this.previousLanguages.has(key)) {
-			this.previousLanguages.set(key, originalLanguageId ?? document.languageId);
+			this.previousLanguages.set(
+				key,
+				originalLanguageId === undefined ? document.languageId : originalLanguageId
+			);
 		}
 		if (document.languageId !== PLAIN_TEXT_LANGUAGE_ID) {
 			await vscode.languages.setTextDocumentLanguage(document, PLAIN_TEXT_LANGUAGE_ID);
@@ -109,7 +114,9 @@ class PlainTextModeManager {
 		if (document) {
 			const key = document.uri.toString();
 			const previousLanguage = this.previousLanguages.get(key);
-			if (previousLanguage && previousLanguage !== document.languageId) {
+			if (previousLanguage === null && document.languageId === PLAIN_TEXT_LANGUAGE_ID) {
+				await redetectLanguage(document);
+			} else if (previousLanguage && previousLanguage !== document.languageId) {
 				await vscode.languages.setTextDocumentLanguage(document, previousLanguage);
 			}
 			this.previousLanguages.delete(key);
@@ -203,9 +210,10 @@ class PlainTextModeManager {
 		);
 
 		const failed: string[] = [];
+		const tooLarge: string[] = [];
 		for (const result of opened) {
 			if (!result.document) {
-				failed.push(basename(result.uri));
+				(result.tooLarge ? tooLarge : failed).push(basename(result.uri));
 				continue;
 			}
 			const editor = await vscode.window.showTextDocument(result.document, {
@@ -219,6 +227,14 @@ class PlainTextModeManager {
 		if (failed.length > 0) {
 			void vscode.window.showWarningMessage(
 				vscode.l10n.t("Could not open in plain text mode: {0}", failed.join(", "))
+			);
+		}
+		if (tooLarge.length > 0) {
+			void vscode.window.showWarningMessage(
+				vscode.l10n.t(
+					"These files are too large for plain text mode: {0}. Open them in VS Code and use Open Anyway if available.",
+					tooLarge.join(", ")
+				)
 			);
 		}
 	}
@@ -235,8 +251,7 @@ class PlainTextModeManager {
 	 *
 	 * 那个占位页不是文本编辑器(没有 TextDocument, 也不会触发 onDidChangeActiveTextEditor),
 	 * 上面的按钮由 VS Code 写死, 唯一能往里加按钮的 `editor/content` 菜单又还是 proposed API,
-	 * 正式发布的扩展用不了. 所以改从标签页事件认出这种文件, 用通知给出等价入口 ——
-	 * 本扩展经扩展宿主打开文档, 不受该上限约束, 点一下就能真正看到内容.
+	 * 正式发布的扩展用不了. 标签页通知根据文件大小提供纯文本操作或引导使用原生入口.
 	 */
 	async maybeOfferForTooLargeTab(uri: vscode.Uri): Promise<void> {
 		const key = uri.toString();
@@ -269,15 +284,26 @@ class PlainTextModeManager {
 		const open = vscode.l10n.t("Open in plain text mode");
 		const notNow = vscode.l10n.t("Not now");
 		const never = vscode.l10n.t("Don't ask again");
-		const choice = await vscode.window.showWarningMessage(
-			vscode.l10n.t(
-				"This file is {0}, too large for the text editor. Open it in plain text mode?",
-				formatFileSize(sizeBytes)
-			),
-			open,
-			notNow,
-			never
-		);
+		const size = formatFileSize(sizeBytes);
+		// 磁盘字节数是同步模型长度的保守估计. 占位页可复用 VS Code 的原生打开操作.
+		const choice = exceedsEditorSizeLimit(sizeBytes, MODEL_SYNC_LIMIT_MB)
+			? await vscode.window.showWarningMessage(
+					vscode.l10n.t(
+						"This file is {0}. To view it in VS Code, use Open Anyway on the editor tab if available.",
+						size
+					),
+					notNow,
+					never
+				)
+			: await vscode.window.showWarningMessage(
+					vscode.l10n.t(
+						"This file is {0}, too large for the text editor. Open it in plain text mode?",
+						size
+					),
+					open,
+					notNow,
+					never
+				);
 		if (choice === open) {
 			await this.openInPlainText(uri, undefined);
 		} else if (choice === never) {

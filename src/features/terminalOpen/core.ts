@@ -350,23 +350,33 @@ export function buildVariants(line: string, options: ParseOptions): PathTarget[]
 
 	let variants: Location[];
 	const traceback = parsePythonTraceback(s0);
-	const s1 = stripWrappers(s0);
 	if (traceback) {
 		variants = [traceback];
-	} else if (/^file:\/\//i.test(s1)) {
-		const fromUri = fileUriToPath(s1, flavor);
-		variants = fromUri ? [fromUri] : [];
-	} else if (isNonFileUrl(s1)) {
-		return [];
 	} else {
-		const s2 = normalizeCandidateText(s0, flavor);
 		variants = [];
-		for (const base of new Set([s2, s1])) {
-			const parsed = parseLocationSuffix(base);
-			if (parsed) {
-				variants.push(parsed);
+		const normalized = normalizeCandidateText(s0, flavor);
+		const original = stripWrappers(s0);
+		const append = (candidate: Location): void => {
+			const rawPath = stripWrappers(candidate.path);
+			if (/^file:\/\//i.test(rawPath)) {
+				const uri = fileUriToPath(rawPath, flavor);
+				if (uri)
+					variants.push(
+						location(
+							uri.path,
+							candidate.line ?? uri.line,
+							candidate.column ?? uri.column
+						)
+					);
+			} else if (!isNonFileUrl(rawPath)) {
+				variants.push({ ...candidate, path: rawPath });
 			}
-			variants.push({ path: base });
+		};
+		for (const base of new Set([normalized, original])) {
+			const uri = /^file:\/\//i.test(base);
+			const parsed = uri ? undefined : parseLocationSuffix(base);
+			if (parsed) append(parsed);
+			append({ path: base });
 		}
 		if (flavor === "posix") {
 			variants = variants.flatMap(v => {
@@ -375,8 +385,9 @@ export function buildVariants(line: string, options: ParseOptions): PathTarget[]
 			});
 		}
 		// git diff 的 a/ b/ 前缀只追加为最低优先级, 真实存在的 a/ 目录不受影响.
+		const gitPrefix = flavor === "win32" ? /^[ab][\\/]/ : /^[ab]\//;
 		const withoutGitPrefix = variants
-			.filter(v => /^[ab][\\/]/.test(v.path))
+			.filter(v => gitPrefix.test(v.path))
 			.map(v => ({ ...v, path: v.path.slice(2) }));
 		variants.push(...withoutGitPrefix);
 	}
@@ -419,8 +430,8 @@ export function resolveTargetPath(
 		if (cwdPath === undefined) {
 			return undefined;
 		}
-		const drive = path.win32.parse(cwdPath).root.slice(0, 2);
-		return path.win32.normalize(drive + target.path);
+		const root = path.win32.parse(cwdPath).root;
+		return root ? path.win32.join(root, target.path) : undefined;
 	}
 	if (isAbsolutePath(target.path, flavor)) {
 		return target.path;

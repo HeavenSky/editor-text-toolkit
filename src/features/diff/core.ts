@@ -135,8 +135,12 @@ function applyRule(text: string, rule: NormalizationRule): string {
 }
 
 /** 按数组顺序依次应用; 只作用于 diff 中显示的文本, 不改动任何源文档. */
-export function applyRules(text: string, rules: NormalizationRule[]): string {
-	return rules.reduce(applyRule, text);
+export function applyRules(text: string, rules: NormalizationRule[], maxLength = Infinity): string {
+	for (const rule of rules) {
+		text = applyRule(text, rule);
+		if (text.length > maxLength) throw new Error("比较归一化输出超过上限");
+	}
+	return text;
 }
 
 /**

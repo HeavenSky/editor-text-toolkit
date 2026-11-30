@@ -16,9 +16,24 @@ const state = vi.hoisted(() => {
 		activeEditor: undefined as unknown,
 		commands: new Map<string, (...args: unknown[]) => unknown>(),
 		events: new Map<string, (...args: any[]) => void>(),
+		size: 0,
+		sizeLimit: 0,
+		warning: vi.fn(async () => undefined),
 	};
 	return {
 		...bundle,
+		get size() {
+			return bundle.size;
+		},
+		set size(value: number) {
+			bundle.size = value;
+		},
+		get sizeLimit() {
+			return bundle.sizeLimit;
+		},
+		set sizeLimit(value: number) {
+			bundle.sizeLimit = value;
+		},
 		reset() {
 			settings.workspaceLanguage = {};
 			settings.globalLanguage = {};
@@ -27,6 +42,9 @@ const state = vi.hoisted(() => {
 			bundle.activeEditor = undefined;
 			bundle.commands.clear();
 			bundle.events.clear();
+			bundle.size = 0;
+			bundle.sizeLimit = 0;
+			bundle.warning.mockClear();
 		},
 	};
 });
@@ -39,8 +57,10 @@ vi.mock("vscode", () => ({
 		get textDocuments() {
 			return state.textDocuments;
 		},
+		fs: { stat: async () => ({ size: state.size }) },
 		getConfiguration: () => ({
-			get: () => undefined,
+			get: (key: string, fallback: unknown) =>
+				key === "editorLargeFileConfirmation" ? state.sizeLimit : fallback,
 			inspect: (key: string) => ({
 				workspaceLanguageValue: state.settings.workspaceLanguage[key],
 				globalLanguageValue: state.settings.globalLanguage[key],
@@ -71,14 +91,17 @@ vi.mock("vscode", () => ({
 		}),
 		setStatusBarMessage: () => ({ dispose: () => {} }),
 		showInformationMessage: vi.fn(),
-		showWarningMessage: vi.fn(),
+		showWarningMessage: state.warning,
 		showErrorMessage: vi.fn(),
 		onDidChangeActiveTextEditor: (callback: (...args: any[]) => void) => {
 			state.events.set("active", callback);
 			return { dispose: () => {} };
 		},
 		tabGroups: {
-			onDidChangeTabs: () => ({ dispose: () => {} }),
+			onDidChangeTabs: (callback: (...args: unknown[]) => void) => {
+				state.events.set("tabs", callback);
+				return { dispose: () => {} };
+			},
 			activeTabGroup: { activeTab: undefined },
 		},
 	},
@@ -95,7 +118,9 @@ vi.mock("vscode", () => ({
 	},
 	l10n: { t: (text: string) => text },
 	StatusBarAlignment: { Left: 1, Right: 2 },
-	TabInputText: class {},
+	TabInputText: class {
+		constructor(public uri: unknown) {}
+	},
 	ConfigurationTarget: { Global: 1, Workspace: 2 },
 }));
 
@@ -106,6 +131,7 @@ vi.mock("../src/features/plainText/openFile", () => ({
 
 import { registerPlainTextMode } from "../src/features/plainText/command";
 import { applyOverrides, isApplied } from "../src/features/plainText/settings";
+import * as vscode from "vscode";
 
 const STORAGE_KEY = "textToolkit.plainText.previousOverrides";
 
@@ -159,6 +185,19 @@ beforeEach(() => {
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 describe("纯文本模式文档关闭与启动恢复", () => {
+	it("超过同步预算的占位页仅提供 VS Code 原生入口指引", async () => {
+		state.sizeLimit = 16;
+		state.size = 1024 ** 3;
+		registerPlainTextMode(context());
+		const uri = { scheme: "file", toString: () => "file:///large.log" } as vscode.Uri;
+		state.events.get("tabs")!({ opened: [{ input: new vscode.TabInputText(uri) }] });
+		await flush();
+		expect(state.warning).toHaveBeenCalledWith(
+			expect.stringContaining("Open Anyway"),
+			"Not now",
+			"Don't ask again"
+		);
+	});
 	it("启动时恢复上次会话遗留的备份", async () => {
 		state.storage.set(STORAGE_KEY, { "": { target: 1, values: { "editor.wordWrap": null } } });
 		state.settings.globalLanguage["editor.wordWrap"] = "on";

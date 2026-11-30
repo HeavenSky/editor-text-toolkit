@@ -61,7 +61,6 @@ production:
 const h = await launch({
 	repo: REPO,
 	id: "ett",
-	port: 9336,
 	setup(ws) {
 		fs.mkdirSync(path.join(ws, "src"), { recursive: true });
 		fs.writeFileSync(path.join(ws, "src/user-service.ts"), SERVICE_TS);

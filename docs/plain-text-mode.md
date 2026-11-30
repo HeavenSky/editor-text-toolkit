@@ -2,7 +2,7 @@
 
 **English** · [简体中文](../zh/docs/plain-text-mode.md)
 
-This page shows how to read, search and edit a large text or log file without lag, and what the mode changes in your settings; it works on any file VS Code can open as text.
+Use plain text mode to reduce editor overhead when reading, searching or editing a large file that VS Code can share with extensions.
 
 ## Enter the mode
 
@@ -11,7 +11,7 @@ The Explorer is the fastest way in, because the file is never rendered normally 
 - Explorer right-click → `Open in Plain Text Mode`: opens the file and enters the mode in one step. Accepts a multi-selection; folders are skipped.
 - `Text Toolkit: Toggle Plain Text Mode`: for the file already in front of you.
 - The size prompt: opening a file of at least `textToolkit.plainText.promptSizeMB` MB (default `2`) asks whether to switch. `Don't ask again` is remembered; re-enable it from the Plain Text Mode entry in the picker. Set the value to `0` to never be asked.
-- Files VS Code refuses to show: above `workbench.editorLargeFileConfirmation` MB, VS Code shows _"The file is not displayed in the text editor because it is very large"_ instead of the content. A notification offers plain text mode for that tab; the file opens through the extension host, which is not bound by that limit, so you do not need `Open Anyway` first. It follows the same `Don't ask again` switch and the same `0` value.
+- Files VS Code refuses to show: above `workbench.editorLargeFileConfirmation` MB, VS Code shows a placeholder. The notification offers plain text mode for files up to 50 MiB on disk. For larger files, use VS Code's `Open Anyway` on the tab if it is available. Both notifications use the same `Don't ask again` choice and the `0` setting.
 - Automatically: files whose extension is listed in `textToolkit.plainText.autoApplyExtensions`, for example `[".log", ".csv"]`, enter the mode without asking.
 
 ## What changes while the mode is on
@@ -24,7 +24,7 @@ The extension writes 29 editor settings under the `[plaintext]` scope: word wrap
 
 ## Leave the mode and restore everything
 
-Leaving the mode restores the language the file would otherwise have had. Editor settings are shared by mode documents in the same settings scope, including those in other windows; their original values are restored when the last such document leaves the mode or closes, including values that were not set before. Starting another window keeps those overrides in place while an existing window still uses them.
+Leaving the mode restores the previous language when it is known. If the extension suppressed language activation when opening the file, VS Code detects the language and offers its language picker if needed. Documents in the same settings scope share the overrides across windows. When the last document leaves the mode or closes, settings that still match the extension's values return to their original state. Settings you changed while the mode was active keep your latest values.
 
 Settings go to Workspace settings when a folder is open, otherwise to User settings. On startup, the extension restores editor settings left by a crashed session if no active window still uses them. The temporary `files.associations` entry always goes to User settings, so nothing is written to a repository's `.vscode/settings.json` for it; an association left behind by a crashed window is removed the next time the extension starts.
 
@@ -38,7 +38,7 @@ Older User settings backups recover automatically when the extension starts in a
 
 The mode removes rendering and language-service work; it does not change how VS Code loads a file. The whole document still lives in memory, and find and replace still run over all of it. Files of tens of MB get noticeably faster; files of hundreds of MB do not.
 
-The `workbench.editorLargeFileConfirmation` limit does not apply, but `files.maxMemoryForLargeFilesMB` still does. The extension deliberately leaves that one alone, because raising it trades stalls for out-of-memory crashes.
+VS Code also caps the size of text it shares with extensions. Use a pager such as `less` if the file exceeds that limit and VS Code cannot open it directly.
 
 ## Tune the overrides
 

@@ -32,6 +32,7 @@
 	"publisher": "HeavenSky",
 	"files": [
 		"out/extension.js",
+		"out/regex-worker.js",
 		"l10n",
 		"media/icon.png",
 		"package.nls.json",

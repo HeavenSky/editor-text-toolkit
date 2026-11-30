@@ -19,8 +19,12 @@ export interface CopyPathConfig {
 /** 暴露层: 在 package.json 中各自声明的常用配置键. */
 export function getCopyPathConfig(): CopyPathConfig {
 	const config = vscode.workspace.getConfiguration("textToolkit.copyPath");
+	const pathStyle = config.get<unknown>("pathStyle");
 	return {
-		pathStyle: config.get<PathStyle>("pathStyle", "absolute"),
+		pathStyle:
+			pathStyle === "relative" || pathStyle === "tilde" || pathStyle === "fileName"
+				? pathStyle
+				: "absolute",
 		separator: config.get<string>("separator", ":"),
 		multiLineFormat: config.get<MultiLineFormat>("multiLineFormat", "range"),
 	};

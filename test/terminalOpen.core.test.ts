@@ -145,6 +145,28 @@ describe("terminalOpen core", () => {
 	});
 
 	describe("buildVariants", () => {
+		it("先拆外部行列后缀, 再去引号或解码 file URI, 保留原路径候选", () => {
+			assert.deepStrictEqual(variants('"a b.ts":12:3,', "posix")[0], {
+				path: "a b.ts",
+				line: 12,
+				column: 3,
+			});
+			assert.deepStrictEqual(variants('"file:///tmp/a%20b.ts",', "posix")[0], {
+				path: "/tmp/a b.ts",
+			});
+			assert.deepStrictEqual(variants('"file:///tmp/a%20b.ts":12,', "posix")[0], {
+				path: "/tmp/a b.ts",
+				line: 12,
+			});
+			assert.ok(variants("a.ts,", "posix").some(candidate => candidate.path === "a.ts,"));
+		});
+
+		it("仅在 Windows 下把反斜杠识别为 Git 路径前缀", () => {
+			assert.deepStrictEqual(variants("a\\dir.txt", "posix"), [{ path: "a\\dir.txt" }]);
+			assert.ok(
+				variants("a\\dir.txt", "win32").some(candidate => candidate.path === "dir.txt")
+			);
+		});
 		const rows: [number, string, PathFlavor, unknown[]][] = [
 			[3, "src/a.ts:12", "posix", [{ path: "src/a.ts", line: 12 }, { path: "src/a.ts:12" }]],
 			[21, "src/a.ts.", "posix", [{ path: "src/a.ts" }, { path: "src/a.ts." }]],
@@ -197,6 +219,12 @@ describe("terminalOpen core", () => {
 	});
 
 	describe("resolveTargetPath", () => {
+		it("win32 根相对路径保留 UNC 服务器与共享名", () => {
+			assert.strictEqual(
+				resolveTargetPath({ path: "\\logs\\a.txt" }, "\\\\server\\share\\work", "win32"),
+				"\\\\server\\share\\logs\\a.txt"
+			);
+		});
 		it("#27 绝对路径不需要 cwd", () => {
 			assert.strictEqual(
 				resolveTargetPath({ path: "/etc/hosts" }, undefined, "posix"),

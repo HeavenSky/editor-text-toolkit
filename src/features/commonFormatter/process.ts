@@ -37,6 +37,7 @@ export function runFormatter(
 		const stderr: Buffer[] = [];
 		let stdoutBytes = 0;
 		let stderrBytes = 0;
+		let inputFinished = false;
 		let failure: Error | undefined;
 		let escalation: Promise<void> | undefined;
 		const diagnostics = (): string => Buffer.concat(stderr).toString("utf8");
@@ -90,9 +91,8 @@ export function runFormatter(
 				stderr.push(chunk.subarray(0, MAX_STDERR_BYTES - stderrBytes));
 			stderrBytes += chunk.length;
 		});
-		child.stdin!.on("error", error => {
-			if ((error as NodeJS.ErrnoException).code !== "EPIPE") stop("无法向格式化进程写入文档");
-		});
+		const inputFailed = (): void => stop("无法向格式化进程写入文档");
+		child.stdin!.on("error", inputFailed);
 		child.on("error", error => {
 			failure = error;
 		});
@@ -101,17 +101,23 @@ export function runFormatter(
 			signal.removeEventListener("abort", cancel);
 			// 父进程退出不代表进程组已经退出, 必须完成后代的强制清理再结束请求.
 			await escalation;
-			if (failure || code !== 0) {
+			if (failure || code !== 0 || !inputFinished) {
 				reject(
 					new FormatterProcessError(
-						failure?.message ?? `格式化进程退出: ${code ?? exitSignal}`,
+						failure?.message ??
+							(code === 0
+								? "无法向格式化进程写入文档"
+								: `格式化进程退出: ${code ?? exitSignal}`),
 						diagnostics(),
 						{ cause: failure }
 					)
 				);
 			} else resolve({ text: Buffer.concat(stdout).toString("utf8"), stderr: diagnostics() });
 		});
-		child.stdin!.end(text, "utf8");
+		child.stdin!.end(text, "utf8", (error?: Error | null) => {
+			if (error) inputFailed();
+			else inputFinished = true;
+		});
 	});
 }
 

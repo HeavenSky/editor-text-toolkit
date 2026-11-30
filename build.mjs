@@ -13,6 +13,7 @@
  * 用法: node build.mjs [--production] [--watch]
  */
 import { readFileSync } from "node:fs";
+import { basename, dirname, extname } from "node:path";
 
 const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
 
@@ -31,8 +32,11 @@ const outfile = pkg.main.replace(/^\.\//, "");
 
 /** @type {import('esbuild').BuildOptions} */
 const options = {
-	entryPoints: ["src/extension.ts"],
-	outfile,
+	entryPoints: {
+		[basename(outfile, extname(outfile))]: "src/extension.ts",
+		"regex-worker": "src/features/regex-worker.ts",
+	},
+	outdir: dirname(outfile),
 	bundle: true,
 	format: "cjs",
 	platform: browser ? "browser" : "node",

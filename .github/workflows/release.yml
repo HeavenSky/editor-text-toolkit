@@ -35,24 +35,27 @@ jobs:
         steps:
             - uses: actions/checkout@v7
 
-            # 不重复跑校验: 等待同一提交在 main 上的 CI 结束, 通过才发布. 标签所在提交没推到 main 时查不到 CI, 5 分钟后失败.
+            # 等同一提交的 CI 通过才发布. 所有未完成状态统一在 30 分钟后停止等待.
             - name: Wait for CI
+              timeout-minutes: 31
               env:
                   GH_TOKEN: ${{ github.token }}
               run: |
-                  started=$SECONDS
+                  deadline=$((SECONDS + 1800))
                   while :; do
-                    state="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&per_page=1" \
+                    state="$(timeout 20s gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&per_page=1" \
                       --jq '.workflow_runs[0] | if . == null then "missing" else "\(.status)/\(.conclusion // "")" end')"
                     case "$state" in
                       completed/success) echo "CI 已通过"; exit 0 ;;
                       completed/*) echo "::error::CI 未通过($state), 不发布; CI 被后续推送取消时在 Actions 页重跑它, 再重跑本工作流"; exit 1 ;;
-                      missing)
-                        if [ $((SECONDS - started)) -gt 300 ]; then
-                          echo "::error::提交 $GITHUB_SHA 没有 CI 运行记录, 先把它推送到 main"
-                          exit 1
-                        fi ;;
                     esac
+                    if [ "$SECONDS" -ge "$deadline" ]; then
+                      echo "::error::等待提交 $GITHUB_SHA 的 CI 超时，最后状态 $state"
+                      if [ "$state" = missing ]; then
+                        echo "提交没有 CI 运行记录，请先推送到 main"
+                      fi
+                      exit 1
+                    fi
                     echo "CI 状态: $state, 30 秒后重试"
                     sleep 30
                   done

@@ -51,7 +51,7 @@ See [Convert case](docs/change-case.md) and [Align lines by a regular expression
 
 ## Open a large log without the editor stalling
 
-Plain text mode switches a file to `plaintext` and turns off highlighting, minimap, folding, hovers and suggestions for plain text only. **Your code files keep their settings.** Opened from the Explorer, a large `.ts` file shows up without waking the TypeScript extension, and leaving the mode restores the language and every setting it changed. See [Open large files in plain text mode](docs/plain-text-mode.md).
+Plain text mode switches a file to `plaintext` and turns off highlighting, minimap, folding, hovers and suggestions for plain text only. Opening a large `.ts` file in this mode can avoid starting the TypeScript extension. Leaving the mode restores the language and keeps any editor settings you changed in the meantime. See [Open large files in plain text mode](docs/plain-text-mode.md).
 
 ## Compare two snippets without saving them
 
@@ -74,7 +74,7 @@ Quotes, brackets and trailing punctuation are stripped, and `path(12,5)`, `#L12`
 
 ## When not to use it
 
-Plain text mode removes rendering and language-service work, not the cost of loading the file: a file of hundreds of MB still loads in full, so use a pager such as `less` for those. To compare two whole files on disk with Git integration, VS Code's built-in `Select for Compare` is enough.
+Plain text mode needs a file VS Code can share with extensions. Use VS Code's `Open Anyway` when available, or a pager such as `less` for very large files. To compare two whole files on disk with Git integration, VS Code's built-in `Select for Compare` is enough.
 
 ## Learn more
 

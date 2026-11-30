@@ -1,7 +1,8 @@
 import * as vscode from "vscode";
 import { getAdvanced, getAlignTemplates, getEditorTabSize } from "../../shared/config";
 import { isBackItem, showMenu, type MenuItem, type PickOutcome } from "../../shared/quickPick";
-import { Block, type Eol } from "./block";
+import { runRegexTask } from "../regexTask";
+import type { Eol } from "./block";
 
 let lastInput: string | undefined;
 
@@ -24,19 +25,53 @@ async function alignSelection(textEditor: vscode.TextEditor, regexInput: string)
 		new vscode.Position(endLine, document.lineAt(endLine).range.end.character)
 	);
 	const eol: Eol = document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
-	const block = new Block(document.getText(range), regexInput, selection.start.line, eol)
-		.trim()
-		.align(getEditorTabSize(document.uri));
-
-	await textEditor.edit(editBuilder => {
-		for (const line of block.lines) {
-			const lineRange = new vscode.Range(
-				new vscode.Position(line.number, 0),
-				new vscode.Position(line.number, document.lineAt(line.number).range.end.character)
-			);
-			editBuilder.replace(lineRange, line.parts.map(part => part.value).join(""));
+	const version = document.version;
+	const text = document.getText(range);
+	const lines = await vscode.window.withProgress(
+		{
+			location: vscode.ProgressLocation.Notification,
+			title: vscode.l10n.t("Align by RegEx"),
+			cancellable: true,
+		},
+		async (_progress, token) => {
+			const controller = new AbortController();
+			const cancellation = token.onCancellationRequested(() => controller.abort());
+			if (token.isCancellationRequested) controller.abort();
+			try {
+				return await runRegexTask(
+					{
+						kind: "align",
+						text,
+						pattern: regexInput,
+						eol,
+						tabSize: getEditorTabSize(document.uri),
+					},
+					controller.signal
+				);
+			} catch {
+				if (!controller.signal.aborted) {
+					void vscode.window.showWarningMessage(
+						vscode.l10n.t(
+							"Regular expression alignment could not finish within its limits. The text was kept unchanged."
+						)
+					);
+				}
+				return [];
+			} finally {
+				cancellation.dispose();
+			}
 		}
+	);
+	if (document.isClosed || document.version !== version) return;
+	const edits = lines.flatMap((text, index) => {
+		const original = document.lineAt(selection.start.line + index);
+		return text === original.text ? [] : [{ range: original.range, text }];
 	});
+	if (edits.length > 0) {
+		await textEditor.edit(editBuilder => {
+			for (const edit of edits) editBuilder.replace(edit.range, edit.text);
+		});
+	}
 }
 
 async function promptForRegex(): Promise<string | undefined> {
