@@ -62,6 +62,7 @@ import { overrideStorage } from "../src/features/plainText/settingsStorage";
 import * as vscode from "vscode";
 
 const STORAGE_KEY = "textToolkit.plainText.previousOverrides";
+const warning = vi.mocked(vscode.window.showWarningMessage);
 
 let root: string;
 let currentContext: vscode.ExtensionContext | undefined;
@@ -93,6 +94,26 @@ const enterWorkspace = (id: string) => {
 const storedScopes = (): string[] =>
 	["file:///wA", "file:///wB", ""].filter(scope => overrideStorage(root, scope).read());
 
+async function waitForRecoveryPrompt(): Promise<void> {
+	await vi.waitFor(() =>
+		expect(warning).toHaveBeenCalledWith(
+			expect.stringContaining("An older plain text settings backup"),
+			"Keep Current Settings",
+			expect.stringContaining("Restore Backup")
+		)
+	);
+}
+
+function deferRecoveryChoice(): (choice: string | undefined) => void {
+	let resolve!: (choice: string | undefined) => void;
+	warning.mockReturnValueOnce(
+		new Promise<string | undefined>(done => {
+			resolve = done;
+		}) as never
+	);
+	return resolve;
+}
+
 beforeEach(() => {
 	state.reset();
 	state.workspaceFile = undefined;
@@ -101,7 +122,7 @@ beforeEach(() => {
 	const cache = path.resolve(".ai-ctx/cache/plain-text-tests");
 	mkdirSync(cache, { recursive: true });
 	root = mkdtempSync(path.join(cache, "settings-"));
-	vi.mocked(vscode.window.showWarningMessage).mockReset();
+	warning.mockReset();
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
@@ -162,6 +183,9 @@ describe("纯文本设置备份的作用域隔离", () => {
 		expect(isApplied(context())).toBe(false);
 		const result = await applyOverrides(context(), { "editor.wordWrap": "on" });
 		expect(result.applied).toBe(0);
+		await waitForRecoveryPrompt();
+		await restoreOverrides(context(), false);
+		expect(warning).toHaveBeenCalledOnce();
 		expect(state.storage.get(STORAGE_KEY)).toEqual({
 			target: 2,
 			values: { "editor.wordWrap": "off" },
@@ -173,37 +197,165 @@ describe("纯文本设置备份的作用域隔离", () => {
 		enterWorkspace("file:///wA");
 		state.settings.workspaceLanguage["editor.wordWrap"] = "on";
 		state.storage.set(STORAGE_KEY, { target: 2, values: { "editor.wordWrap": "off" } });
-		vi.mocked(vscode.window.showWarningMessage).mockResolvedValue(
-			"Restore Backup to This Workspace" as never
-		);
+		warning.mockResolvedValue("Restore Backup to This Workspace" as never);
 		await restoreOverrides(context(), false);
-		expect(state.settings.workspaceLanguage["editor.wordWrap"]).toBe("off");
+		await vi.waitFor(() =>
+			expect(state.settings.workspaceLanguage["editor.wordWrap"]).toBe("off")
+		);
 		await applyOverrides(context(), { "editor.wordWrap": "on" });
 		await restoreOverrides(context());
 		expect(state.settings.workspaceLanguage["editor.wordWrap"]).toBe("off");
 	});
 
-	it("选择删除备份后清掉旧记录, 覆盖与恢复照常工作", async () => {
+	it("保留当前设置会弃用无标识的工作区备份, 覆盖与恢复照常工作", async () => {
 		enterWorkspace("file:///wA");
 		state.settings.workspaceLanguage["editor.wordWrap"] = "bounded";
 		state.storage.set(STORAGE_KEY, { target: 2, values: { "editor.wordWrap": "off" } });
-		vi.mocked(vscode.window.showWarningMessage).mockResolvedValue("Delete Backup" as never);
+		warning.mockResolvedValue("Keep Current Settings" as never);
+		await restoreOverrides(context(), false);
+		await vi.waitFor(() =>
+			expect(overrideStorage(root, "legacy-workspace-without-id").read()).toBeNull()
+		);
+		expect(state.settings.workspaceLanguage["editor.wordWrap"]).toBe("bounded");
 		const result = await applyOverrides(context(), { "editor.wordWrap": "on" });
 		expect(result.applied).toBe(1);
-		expect(state.storage.get(STORAGE_KEY)).toBeUndefined();
 		expect(state.settings.workspaceLanguage["editor.wordWrap"]).toBe("on");
 		await restoreOverrides(context());
 		expect(state.settings.workspaceLanguage["editor.wordWrap"]).toBe("bounded");
 	});
 
-	it("旧版用户级备份可自动恢复, 墓碑阻止旧缓存再次导入", async () => {
+	it("旧版用户级备份等待显式恢复, 墓碑阻止旧缓存再次导入", async () => {
 		state.storage.set(STORAGE_KEY, { target: 1, values: { "editor.wordWrap": "off" } });
 		state.settings.globalLanguage["editor.wordWrap"] = "on";
+		const choose = deferRecoveryChoice();
 		await restoreOverrides(context(), false);
+		await waitForRecoveryPrompt();
+		expect(state.settings.globalLanguage["editor.wordWrap"]).toBe("on");
+		expect(isApplied(context())).toBe(true);
+		choose("Restore Backup");
+		await vi.waitFor(() => expect(overrideStorage(root, "").read()).toBeNull());
 		expect(state.settings.globalLanguage["editor.wordWrap"]).toBe("off");
 		state.settings.globalLanguage["editor.wordWrap"] = "bounded";
 		await restoreOverrides(context(true), false);
 		expect(state.settings.globalLanguage["editor.wordWrap"]).toBe("bounded");
+		expect(warning).toHaveBeenCalledOnce();
+	});
+
+	it("多个窗口共用一个提示, 关闭保留备份且同一窗口不重复提示", async () => {
+		const storage = overrideStorage(root, "");
+		const entry = { target: 1, values: { "editor.wordWrap": "off" }, owners: {} };
+		await storage.exclusive(async () => storage.save(entry));
+		state.settings.globalLanguage["editor.wordWrap"] = "bounded";
+		const choose = deferRecoveryChoice();
+		const first = context();
+		await Promise.all([restoreOverrides(first, false), restoreOverrides(context(true), false)]);
+		await waitForRecoveryPrompt();
+		expect(await applyOverrides(first, { "editor.wordWrap": "on" })).toEqual({
+			applied: 0,
+			failed: ["editor.wordWrap"],
+		});
+		expect(warning).toHaveBeenCalledOnce();
+		choose(undefined);
+		await restoreOverrides(first, false);
+		expect(warning).toHaveBeenCalledOnce();
+		expect(storage.read()).toEqual(entry);
+		expect(state.settings.globalLanguage["editor.wordWrap"]).toBe("bounded");
+	});
+
+	it("用户在提示期间编辑设置时保留新值及旧备份", async () => {
+		const storage = overrideStorage(root, "");
+		const entry = { target: 1, values: { "editor.wordWrap": "off" }, owners: {} };
+		await storage.exclusive(async () => storage.save(entry));
+		state.settings.globalLanguage["editor.wordWrap"] = "on";
+		const choose = deferRecoveryChoice();
+		await restoreOverrides(context(), false);
+		await waitForRecoveryPrompt();
+		state.settings.globalLanguage["editor.wordWrap"] = "bounded";
+		choose("Restore Backup");
+		await vi.waitFor(() => expect(warning).toHaveBeenCalledTimes(2));
+		expect(warning).toHaveBeenLastCalledWith(
+			expect.stringContaining("changed while the prompt was open")
+		);
+		expect(state.settings.globalLanguage["editor.wordWrap"]).toBe("bounded");
+		expect(storage.read()).toEqual(entry);
+	});
+
+	it("保留当前设置采纳提示期间的新值, 并保留其他工作区的旧备份", async () => {
+		enterWorkspace("file:///wA");
+		const other = { target: 2, values: { "editor.wordWrap": "off" } };
+		const memento = {
+			"file:///wA": { target: 2, values: { "editor.wordWrap": null } },
+			"file:///wB": other,
+		};
+		state.storage.set(STORAGE_KEY, memento);
+		state.settings.workspaceLanguage["editor.wordWrap"] = "on";
+		const choose = deferRecoveryChoice();
+		await restoreOverrides(context(), false);
+		await waitForRecoveryPrompt();
+		state.settings.workspaceLanguage["editor.wordWrap"] = "bounded";
+		choose("Keep Current Settings");
+		await vi.waitFor(() => expect(overrideStorage(root, "file:///wA").read()).toBeNull());
+		expect(state.settings.workspaceLanguage["editor.wordWrap"]).toBe("bounded");
+		expect(state.storage.get(STORAGE_KEY)).toEqual(memento);
+		enterWorkspace("file:///wB");
+		expect(isApplied(context())).toBe(true);
+	});
+
+	it("无标识备份在等待期间变化后, 旧的恢复确认不生效", async () => {
+		enterWorkspace("file:///wA");
+		state.settings.workspaceLanguage["editor.wordWrap"] = "on";
+		state.storage.set(STORAGE_KEY, { target: 2, values: { "editor.wordWrap": "off" } });
+		const choose = deferRecoveryChoice();
+		await restoreOverrides(context(), false);
+		await waitForRecoveryPrompt();
+		const replacement = { target: 2, values: { "editor.wordWrap": "bounded" } };
+		state.storage.set(STORAGE_KEY, replacement);
+		choose("Restore Backup to This Workspace");
+		await vi.waitFor(() => expect(warning).toHaveBeenCalledTimes(2));
+		expect(state.settings.workspaceLanguage["editor.wordWrap"]).toBe("on");
+		expect(state.storage.get(STORAGE_KEY)).toEqual(replacement);
+	});
+
+	it("无标识工作区备份的选择无法作用于后来切换到的工作区", async () => {
+		enterWorkspace("file:///wA");
+		const backup = { target: 2, values: { "editor.wordWrap": "off" } };
+		state.storage.set(STORAGE_KEY, backup);
+		const choose = deferRecoveryChoice();
+		await restoreOverrides(context(), false);
+		await waitForRecoveryPrompt();
+		enterWorkspace("file:///wB");
+		state.settings.workspaceLanguage["editor.wordWrap"] = "bounded";
+		choose("Restore Backup to This Workspace");
+		await vi.waitFor(() => expect(warning).toHaveBeenCalledTimes(2));
+		expect(state.settings.workspaceLanguage["editor.wordWrap"]).toBe("bounded");
+		expect(state.storage.get(STORAGE_KEY)).toEqual(backup);
+	});
+
+	it("混合备份仅自动还原有写入证据的键", async () => {
+		const storage = overrideStorage(root, "");
+		await storage.exclusive(async () =>
+			storage.save({
+				target: 1,
+				owners: {},
+				values: { "editor.wordWrap": "off", "editor.fontSize": 14 },
+				written: { "editor.fontSize": 16 },
+				legacyKeys: ["editor.wordWrap"],
+			})
+		);
+		state.settings.globalLanguage = { "editor.wordWrap": "bounded", "editor.fontSize": 16 };
+		const choose = deferRecoveryChoice();
+		expect(await restoreOverrides(context(), false)).toBe(1);
+		await waitForRecoveryPrompt();
+		expect(state.settings.globalLanguage).toEqual({
+			"editor.wordWrap": "bounded",
+			"editor.fontSize": 14,
+		});
+		choose("Keep Current Settings");
+		await vi.waitFor(() => expect(storage.read()).toBeNull());
+		expect(state.settings.globalLanguage).toEqual({
+			"editor.wordWrap": "bounded",
+			"editor.fontSize": 14,
+		});
 	});
 
 	it("不同作用域同时应用和恢复不会覆盖对方备份", async () => {

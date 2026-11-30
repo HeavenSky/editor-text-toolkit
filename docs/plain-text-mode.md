@@ -30,9 +30,9 @@ Settings go to Workspace settings when a folder is open, otherwise to User setti
 
 ## Recover an older settings backup
 
-If a warning says an older plain text settings backup has no workspace identity, open the workspace where you originally enabled the mode and choose `Restore Backup to This Workspace`, or choose `Delete Backup` to discard it when the original values are no longer needed — deleting the backup loses the recorded values, so re-apply those settings by hand if the workspace still has the overrides. The extension keeps the backup until you restore, delete or dismiss it, and pauses editor setting overrides until it is resolved. You can still switch document languages while the backup is unresolved. Dismissing only silences the current window; the warning reappears in the next window until the backup is restored or deleted.
+Choose `Keep Current Settings` to keep your current values and discard the old backup. Choose `Restore Backup` to replace the affected values with the saved settings. If the backup has no workspace identity, open the workspace where you originally enabled the mode and choose `Restore Backup to This Workspace`. Review older User settings backups in a window without a folder open.
 
-Older User settings backups recover automatically when the extension starts in a window without a folder open.
+Dismiss the prompt to keep the backup for later. Open a new window to review it again. Editor setting overrides pause while the backup is pending, and language switching remains available. If settings or the backup change while the prompt is open, review the retained backup again before restoring.
 
 ## What it cannot speed up
 

@@ -7,6 +7,7 @@ import { overrideStorage, processIsAlive, type StoredEntry } from "./settingsSto
 const STORAGE_KEY = "textToolkit.plainText.previousOverrides";
 /** 无工作区窗口的备份作用域: 用户级设置被同一配置的全部窗口共享. */
 const USER_SCOPE = "";
+const UNIDENTIFIED_WORKSPACE_SCOPE = "legacy-workspace-without-id";
 
 interface LegacyEntry {
 	target: vscode.ConfigurationTarget;
@@ -14,7 +15,7 @@ interface LegacyEntry {
 }
 
 const owners = new WeakMap<vscode.ExtensionContext, string>();
-const warned = new WeakSet<vscode.ExtensionContext>();
+const prompted = new WeakMap<vscode.ExtensionContext, Set<string>>();
 
 function ownerId(context: vscode.ExtensionContext): string {
 	let owner = owners.get(context);
@@ -82,41 +83,206 @@ function legacyEntry(context: vscode.ExtensionContext, scope: string): LegacyEnt
 	return (stored as Record<string, LegacyEntry>)[scope];
 }
 
-function readEntry(context: vscode.ExtensionContext, scope: string): StoredEntry | undefined {
-	const entry = storageFor(context, scope).read();
+function readEntry(
+	context: vscode.ExtensionContext,
+	scope: string,
+	entry = storageFor(context, scope).read()
+): StoredEntry | undefined {
 	if (entry !== undefined) return entry ?? undefined;
 	const legacy = legacyEntry(context, scope);
 	return legacy ? { ...legacy, values: { ...legacy.values }, owners: {} } : undefined;
 }
 
-async function resolveLegacyWorkspace(context: vscode.ExtensionContext): Promise<boolean> {
-	const old = context.globalState.get<LegacyEntry>(STORAGE_KEY);
-	if (old?.target !== vscode.ConfigurationTarget.Workspace) return true;
-	// 无身份的工作区备份不能自动归属, 也不能覆盖. 用户选择恢复或删除后才消费旧记录.
-	if (!vscode.workspace.workspaceFolders?.length || warned.has(context)) return false;
-	warned.add(context);
-	const restore = vscode.l10n.t("Restore Backup to This Workspace");
-	const remove = vscode.l10n.t("Delete Backup");
-	const choice = await vscode.window.showWarningMessage(
-		vscode.l10n.t(
-			"An older plain text settings backup has no workspace identity. Restore it here only if this is the original workspace. Editor setting overrides are paused until the backup is restored or deleted."
-		),
-		restore,
-		remove
+function unidentifiedStorage(context: vscode.ExtensionContext) {
+	return overrideStorage<LegacyEntry>(
+		context.globalStorageUri.fsPath,
+		UNIDENTIFIED_WORKSPACE_SCOPE
 	);
-	warned.delete(context);
-	// 删除等同放弃备份: 原值不再还原, 需要时用户自行重设.
-	if (choice === remove) {
-		await context.globalState.update(STORAGE_KEY, undefined);
-		return true;
+}
+
+function unidentifiedMemento(context: vscode.ExtensionContext): LegacyEntry | undefined {
+	const entry = context.globalState.get<LegacyEntry>(STORAGE_KEY);
+	return entry?.target === vscode.ConfigurationTarget.Workspace ? entry : undefined;
+}
+
+function readUnidentified(context: vscode.ExtensionContext): LegacyEntry | undefined {
+	const entry = unidentifiedStorage(context).read();
+	return entry === undefined ? unidentifiedMemento(context) : (entry ?? undefined);
+}
+
+function legacyKeys(entry: StoredEntry | undefined): string[] {
+	if (!entry) return [];
+	return entry.written === undefined
+		? Object.keys(entry.values)
+		: (entry.legacyKeys ?? []).filter(key => Object.hasOwn(entry.values, key));
+}
+
+function forgetKey(entry: StoredEntry, key: string): void {
+	delete entry.values[key];
+	if (entry.written) delete entry.written[key];
+	if (entry.writing) delete entry.writing[key];
+	if (entry.legacyKeys)
+		entry.legacyKeys = entry.legacyKeys.filter(candidate => candidate !== key);
+}
+
+interface LegacyRecovery extends LegacyEntry {
+	sourceScope: string;
+}
+
+function recoveryFor(
+	context: vscode.ExtensionContext,
+	scope: string,
+	entry: StoredEntry | undefined
+): LegacyRecovery | undefined {
+	if (entry && Object.values(entry.owners).some(processIsAlive)) return undefined;
+	const keys = legacyKeys(entry);
+	if (entry && keys.length) {
+		const values = Object.fromEntries(keys.map(key => [key, entry.values[key]]));
+		return { sourceScope: scope, target: entry.target, values };
 	}
-	if (choice !== restore) return false;
+	if (scope === USER_SCOPE || (entry && Object.keys(entry.values).length)) return undefined;
+	const unidentified = readUnidentified(context);
+	return unidentified
+		? { ...unidentified, sourceScope: UNIDENTIFIED_WORKSPACE_SCOPE }
+		: undefined;
+}
+
+function snapshotValues(recovery: LegacyRecovery): Record<string, unknown> {
 	const configuration = plainTextConfiguration();
-	for (const [key, value] of Object.entries(old.values)) {
-		await configuration.update(key, value === null ? undefined : value, old.target, true);
-	}
-	await context.globalState.update(STORAGE_KEY, undefined);
-	return true;
+	return structuredClone(
+		Object.fromEntries(
+			Object.keys(recovery.values).map(key => [
+				key,
+				readScopedValue(configuration, key, recovery.target),
+			])
+		)
+	);
+}
+
+function notifyRecoveryDrift(): void {
+	void vscode.window.showWarningMessage(
+		vscode.l10n.t(
+			"Plain text settings or the backup changed while the prompt was open. Open a new window to review any remaining backup."
+		)
+	);
+}
+
+async function finishLegacyRecovery(
+	context: vscode.ExtensionContext,
+	scope: string,
+	recovery: LegacyRecovery,
+	snapshot: Record<string, unknown>,
+	restore: boolean
+): Promise<boolean> {
+	const storage = storageFor(context, scope);
+	return storage.exclusive(async () => {
+		const entry = readEntry(context, scope);
+		if (
+			scope !== workspaceScopeId() ||
+			!isDeepStrictEqual(recovery, recoveryFor(context, scope, entry)) ||
+			(restore && !isDeepStrictEqual(snapshot, snapshotValues(recovery)))
+		) {
+			notifyRecoveryDrift();
+			return false;
+		}
+
+		const remaining = { ...recovery.values };
+		let drifted = false;
+		let failed = false;
+		for (const [key, value] of Object.entries(recovery.values)) {
+			if (restore) {
+				const configuration = plainTextConfiguration();
+				const current = readScopedValue(configuration, key, recovery.target);
+				if (scope !== workspaceScopeId() || !isDeepStrictEqual(current, snapshot[key])) {
+					drifted = true;
+					continue;
+				}
+				const previous = value === null ? undefined : value;
+				if (!isDeepStrictEqual(current, previous)) {
+					try {
+						await configuration.update(key, previous, recovery.target, true);
+					} catch (error) {
+						if (!failed) reportError(error);
+						failed = true;
+						continue;
+					}
+				}
+			}
+			delete remaining[key];
+			if (recovery.sourceScope === scope && entry) forgetKey(entry, key);
+		}
+
+		if (recovery.sourceScope === UNIDENTIFIED_WORKSPACE_SCOPE) {
+			const store = unidentifiedStorage(context);
+			store.save(
+				Object.keys(remaining).length
+					? { target: recovery.target, values: remaining }
+					: null
+			);
+		} else if (entry) {
+			storage.save(Object.keys(entry.values).length ? entry : null);
+		}
+		if (drifted) notifyRecoveryDrift();
+		return !drifted && !failed;
+	});
+}
+
+function offerLegacyRecovery(
+	context: vscode.ExtensionContext,
+	scope: string,
+	recovery: LegacyRecovery | undefined
+): void {
+	if (!recovery) return;
+	const shown = prompted.get(context) ?? new Set<string>();
+	prompted.set(context, shown);
+	const { sourceScope } = recovery;
+	if (shown.has(sourceScope)) return;
+	const claim = storageFor(context, `legacy-settings-prompt:${sourceScope}`);
+	const storage = storageFor(context, scope);
+	// 提示持有独立的锁, 等待用户期间设置恢复与文档切换仍可继续.
+	void claim
+		.tryExclusive(async () => {
+			const pending = await storage.exclusive(async () => {
+				if (shown.has(sourceScope) || scope !== workspaceScopeId()) return undefined;
+				const current = recoveryFor(context, scope, readEntry(context, scope));
+				if (current?.sourceScope !== sourceScope) return undefined;
+				return { recovery: structuredClone(current), snapshot: snapshotValues(current) };
+			});
+			if (!pending) return;
+			shown.add(sourceScope);
+			const unidentified = sourceScope === UNIDENTIFIED_WORKSPACE_SCOPE;
+			const keep = vscode.l10n.t("Keep Current Settings");
+			const restore = unidentified
+				? vscode.l10n.t("Restore Backup to This Workspace")
+				: vscode.l10n.t("Restore Backup");
+			const message = unidentified
+				? vscode.l10n.t(
+						"An older plain text settings backup has no workspace identity. Restore it only in the original workspace. Keeping current settings discards the backup."
+					)
+				: vscode.l10n.t(
+						"An older plain text settings backup is available. Restoring it replaces the affected values in {0}. Keeping current settings discards the backup.",
+						pending.recovery.target === vscode.ConfigurationTarget.Global
+							? vscode.l10n.t("User settings")
+							: vscode.l10n.t("Workspace settings")
+					);
+			const choice = await vscode.window.showWarningMessage(message, keep, restore);
+			if (choice !== restore && choice !== keep) return;
+			if (
+				await finishLegacyRecovery(
+					context,
+					scope,
+					pending.recovery,
+					pending.snapshot,
+					choice === restore
+				)
+			) {
+				const next = await storage.exclusive(async () =>
+					recoveryFor(context, scope, readEntry(context, scope))
+				);
+				offerLegacyRecovery(context, scope, next);
+			}
+		})
+		.catch(reportError);
 }
 
 function reportError(error: unknown): void {
@@ -153,20 +319,17 @@ export async function applyOverrides(
 	const scope = workspaceScopeId();
 	const storage = storageFor(context, scope);
 	try {
-		if (!(await resolveLegacyWorkspace(context)))
-			return { applied: 0, failed: Object.keys(overrides) };
-		return await storage.exclusive(async () => {
-			const entry = readEntry(context, scope) ?? {
-				target,
-				values: {},
-				owners: {},
-				written: {},
-			};
-			if (!entry.written) {
-				entry.legacyKeys = Object.keys(entry.values);
-				entry.written = {};
+		const { applied, failed, recovery } = await storage.exclusive(async () => {
+			const previous = readEntry(context, scope);
+			if (legacyKeys(previous).length || readUnidentified(context)) {
+				return {
+					applied: 0,
+					failed: Object.keys(overrides),
+					recovery: recoveryFor(context, scope, previous),
+				};
 			}
-			const written = entry.written;
+			const entry = previous ?? { target, values: {}, owners: {}, written: {} };
+			const written = (entry.written ??= {});
 			const writing = (entry.writing ??= {});
 			entry.owners[ownerId(context)] = process.pid;
 			const failed: string[] = [];
@@ -197,8 +360,6 @@ export async function applyOverrides(
 					}
 					written[key] = value ?? null;
 					delete writing[key];
-					if (entry.legacyKeys)
-						entry.legacyKeys = entry.legacyKeys.filter(candidate => candidate !== key);
 					storage.save(entry);
 					applied++;
 				} catch {
@@ -207,6 +368,8 @@ export async function applyOverrides(
 			}
 			return { applied, failed };
 		});
+		offerLegacyRecovery(context, scope, recovery);
+		return { applied, failed };
 	} catch (error) {
 		reportError(error);
 		return { applied: 0, failed: Object.keys(overrides) };
@@ -221,27 +384,26 @@ export async function restoreOverrides(
 	const scope = workspaceScopeId();
 	const storage = storageFor(context, scope);
 	try {
-		if (!(await resolveLegacyWorkspace(context))) return 0;
-		return await storage.exclusive(async () => {
-			const entry = readEntry(context, scope);
-			if (!entry) return 0;
+		const { restored, recovery } = await storage.exclusive(async () => {
+			const persisted = storage.read();
+			const entry = readEntry(context, scope, persisted);
+			if (!entry) return { restored: 0, recovery: recoveryFor(context, scope, undefined) };
 			if (releaseOwner) delete entry.owners[ownerId(context)];
 			for (const [owner, pid] of Object.entries(entry.owners)) {
 				if (!processIsAlive(pid)) delete entry.owners[owner];
 			}
 			if (Object.keys(entry.owners).length > 0) {
 				storage.save(entry);
-				return 0;
+				return { restored: 0 };
 			}
+			const unverified = new Set(legacyKeys(entry));
 			let restored = 0;
 			for (const [key, value] of Object.entries(entry.values)) {
 				try {
 					const configuration = plainTextConfiguration();
 					const current = readScopedValue(configuration, key, entry.target) ?? null;
-					const matchesWrite =
-						!entry.written ||
-						entry.legacyKeys?.includes(key) ||
-						stillOwned(entry, key, current);
+					const matchesWrite = stillOwned(entry, key, current);
+					if (!matchesWrite && unverified.has(key)) continue;
 					if (matchesWrite && !isDeepStrictEqual(current, value)) {
 						await configuration.update(
 							key,
@@ -251,16 +413,17 @@ export async function restoreOverrides(
 						);
 						restored++;
 					}
-					delete entry.values[key];
-					if (entry.written) delete entry.written[key];
-					if (entry.writing) delete entry.writing[key];
+					forgetKey(entry, key);
 				} catch {
 					// 保留失败键供下次恢复, 不把暂时写入失败当成已恢复.
 				}
 			}
-			storage.save(Object.keys(entry.values).length ? entry : null);
-			return restored;
+			const pending = Object.keys(entry.values).length ? entry : undefined;
+			if (persisted !== undefined || !pending) storage.save(pending ?? null);
+			return { restored, recovery: recoveryFor(context, scope, pending) };
 		});
+		offerLegacyRecovery(context, scope, recovery);
+		return restored;
 	} catch (error) {
 		reportError(error);
 		return 0;

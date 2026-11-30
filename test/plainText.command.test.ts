@@ -131,6 +131,7 @@ vi.mock("../src/features/plainText/openFile", () => ({
 
 import { registerPlainTextMode } from "../src/features/plainText/command";
 import { applyOverrides, isApplied } from "../src/features/plainText/settings";
+import { overrideStorage } from "../src/features/plainText/settingsStorage";
 import * as vscode from "vscode";
 
 const STORAGE_KEY = "textToolkit.plainText.previousOverrides";
@@ -198,8 +199,16 @@ describe("纯文本模式文档关闭与启动恢复", () => {
 			"Don't ask again"
 		);
 	});
-	it("启动时恢复上次会话遗留的备份", async () => {
-		state.storage.set(STORAGE_KEY, { "": { target: 1, values: { "editor.wordWrap": null } } });
+	it("启动时恢复有写入证据的上次会话备份", async () => {
+		const store = overrideStorage(root, "");
+		await store.exclusive(async () =>
+			store.save({
+				target: 1,
+				values: { "editor.wordWrap": null },
+				written: { "editor.wordWrap": "on" },
+				owners: {},
+			})
+		);
 		state.settings.globalLanguage["editor.wordWrap"] = "on";
 		expect(state.settings.globalLanguage["editor.wordWrap"]).toBe("on");
 
@@ -208,6 +217,34 @@ describe("纯文本模式文档关闭与启动恢复", () => {
 
 		expect(hasBackup()).toBe(false);
 		expect(state.settings.globalLanguage["editor.wordWrap"]).toBeUndefined();
+	});
+
+	it("启动时等待旧备份选择期间依然可以切换语言", async () => {
+		state.storage.set(STORAGE_KEY, { "": { target: 1, values: { "editor.wordWrap": null } } });
+		state.settings.globalLanguage["editor.wordWrap"] = "bounded";
+		let dismiss!: () => void;
+		state.warning.mockReturnValueOnce(
+			new Promise<undefined>(resolve => {
+				dismiss = () => resolve(undefined);
+			})
+		);
+		registerPlainTextMode(context());
+		await vi.waitFor(() =>
+			expect(state.warning).toHaveBeenCalledWith(
+				expect.stringContaining("An older plain text settings backup"),
+				"Keep Current Settings",
+				"Restore Backup"
+			)
+		);
+		const doc = document("file:///a.log", "log");
+		state.activeEditor = editor(doc);
+		state.textDocuments = [doc];
+		await state.commands.get("textToolkit.plainText.toggle")!();
+		expect(doc.languageId).toBe("plaintext");
+		expect(state.settings.globalLanguage["editor.wordWrap"]).toBe("bounded");
+		dismiss();
+		await flush();
+		expect(hasBackup()).toBe(true);
 	});
 
 	it("新窗口启动不会恢复另一活跃窗口的覆盖", async () => {

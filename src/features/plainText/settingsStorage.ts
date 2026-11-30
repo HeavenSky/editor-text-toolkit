@@ -51,52 +51,66 @@ export function overrideStorage<T = StoredEntry>(root: string, scope: string) {
 				fs.rmSync(temporary, { force: true });
 			}
 		},
-		async exclusive<T>(run: () => Promise<T>): Promise<T> {
-			fs.mkdirSync(directory, { recursive: true });
-			const owner = `${process.pid}-${randomUUID()}`;
-			const candidate = `${lock}.${owner}`;
-			fs.mkdirSync(candidate);
-			let acquired = false;
-			try {
-				// 先准备完整所有者信息再原子认领, 消除 mkdir 后崩溃留下空锁的窗口.
-				fs.writeFileSync(path.join(candidate, owner), "", { flag: "wx", mode: 0o600 });
-				const deadline = Date.now() + 10_000;
-				for (;;) {
-					try {
-						fs.renameSync(candidate, lock);
-						acquired = true;
-						break;
-					} catch (error) {
-						const code = (error as NodeJS.ErrnoException).code ?? "";
-						const occupied =
-							["EEXIST", "ENOTEMPTY"].includes(code) ||
-							(["EPERM", "EACCES"].includes(code) && fs.existsSync(lock));
-						if (!occupied) throw error;
-					}
-					try {
-						const previousOwners = fs.readdirSync(lock);
-						if (previousOwners.length === 0) fs.rmdirSync(lock);
-						for (const previous of previousOwners) {
-							const pid = Number(previous.split("-")[0]);
-							if (Number.isInteger(pid) && pid > 0 && !processIsAlive(pid)) {
-								// 只有成功删除旧 owner 的竞争者才删目录, 避免删除新持有者的锁.
-								fs.unlinkSync(path.join(lock, previous));
-								fs.rmdirSync(lock);
-							}
-						}
-					} catch (error) {
-						const code = (error as NodeJS.ErrnoException).code ?? "";
-						if (!["ENOENT", "ENOTEMPTY"].includes(code)) throw error;
-					}
-					if (Date.now() >= deadline) throw new Error("等待纯文本设置锁超时, 请重试");
-					await new Promise(resolve => setTimeout(resolve, 25));
-				}
-				return await run();
-			} finally {
-				// 先原子释放, 再清理自己的目录, 不触碰下一位持有者的新锁.
-				if (acquired) fs.renameSync(lock, candidate);
-				fs.rmSync(candidate, { recursive: true, force: true });
-			}
+		exclusive<T>(run: () => Promise<T>): Promise<T> {
+			return acquire(run, true);
+		},
+		tryExclusive<T>(run: () => Promise<T>): Promise<T | undefined> {
+			return acquire(run, false);
 		},
 	};
+
+	function acquire<T>(run: () => Promise<T>, wait: true): Promise<T>;
+	function acquire<T>(run: () => Promise<T>, wait: false): Promise<T | undefined>;
+	async function acquire<T>(run: () => Promise<T>, wait: boolean): Promise<T | undefined> {
+		fs.mkdirSync(directory, { recursive: true });
+		const owner = `${process.pid}-${randomUUID()}`;
+		const candidate = `${lock}.${owner}`;
+		fs.mkdirSync(candidate);
+		let acquired = false;
+		try {
+			// 先准备完整所有者信息再原子认领, 消除 mkdir 后崩溃留下空锁的窗口.
+			fs.writeFileSync(path.join(candidate, owner), "", { flag: "wx", mode: 0o600 });
+			const deadline = Date.now() + 10_000;
+			acquireLock: for (;;) {
+				try {
+					fs.renameSync(candidate, lock);
+					acquired = true;
+					break;
+				} catch (error) {
+					const code = (error as NodeJS.ErrnoException).code ?? "";
+					const occupied =
+						["EEXIST", "ENOTEMPTY"].includes(code) ||
+						(["EPERM", "EACCES"].includes(code) && fs.existsSync(lock));
+					if (!occupied) throw error;
+				}
+				try {
+					const previousOwners = fs.readdirSync(lock);
+					if (previousOwners.length === 0) {
+						fs.rmdirSync(lock);
+						continue;
+					}
+					for (const previous of previousOwners) {
+						const pid = Number(previous.split("-")[0]);
+						if (Number.isInteger(pid) && pid > 0 && !processIsAlive(pid)) {
+							// 只有成功删除旧 owner 的竞争者才删目录, 避免删除新持有者的锁.
+							fs.unlinkSync(path.join(lock, previous));
+							fs.rmdirSync(lock);
+							continue acquireLock;
+						}
+					}
+				} catch (error) {
+					const code = (error as NodeJS.ErrnoException).code ?? "";
+					if (!["ENOENT", "ENOTEMPTY"].includes(code)) throw error;
+				}
+				if (!wait) return undefined;
+				if (Date.now() >= deadline) throw new Error("等待纯文本设置锁超时, 请重试");
+				await new Promise(resolve => setTimeout(resolve, 25));
+			}
+			return await run();
+		} finally {
+			// 先原子释放, 再清理自己的目录, 不触碰下一位持有者的新锁.
+			if (acquired) fs.renameSync(lock, candidate);
+			fs.rmSync(candidate, { recursive: true, force: true });
+		}
+	}
 }

@@ -59,13 +59,17 @@ setInterval(() => {}, 1000);`;
 					throw new Error("持锁进程提前退出");
 				}),
 			]);
+			const store = overrideStorage(root, "shared");
+			expect(await store.tryExclusive(async () => "acquired")).toBeUndefined();
 			const exited = once(child, "exit");
 			child.kill("SIGKILL");
 			await exited;
-			const store = overrideStorage(root, "shared");
-			await store.exclusive(async () =>
-				store.save({ target: 1, values: { original: "off" }, owners: {} })
-			);
+			expect(
+				await store.tryExclusive(async () => {
+					store.save({ target: 1, values: { original: "off" }, owners: {} });
+					return "acquired";
+				})
+			).toBe("acquired");
 			expect(store.read()?.values.original).toBe("off");
 		} finally {
 			child.kill("SIGKILL");
